@@ -6,7 +6,7 @@ import json
 import re
 from enum import StrEnum
 from functools import lru_cache
-from typing import Annotated, Any
+from typing import Annotated, Any, ClassVar
 from urllib.parse import quote_plus
 
 from pydantic import Field, computed_field, field_validator, model_validator
@@ -113,6 +113,16 @@ class BaseServiceSettings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "json"
 
+    _FIXED_ENV: ClassVar[Environment | None] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_fixed_environment(cls, data: Any) -> Any:
+        """Keep explicit environment subclasses bound to their target environment."""
+        if cls._FIXED_ENV is not None and isinstance(data, dict):
+            data["APP_ENV"] = cls._FIXED_ENV
+        return data
+
     @field_validator("CORS_ORIGINS", "CORS_ALLOW_METHODS", "CORS_ALLOW_HEADERS", mode="before")
     @classmethod
     def _validate_list_field(cls, value: Any) -> list[str]:
@@ -204,6 +214,7 @@ class BaseServiceSettings(BaseSettings):
 class DevelopmentSettings(BaseServiceSettings):
     """Development environment defaults."""
 
+    _FIXED_ENV: ClassVar[Environment] = Environment.DEVELOPMENT
     APP_ENV: Environment = Environment.DEVELOPMENT
     DEBUG: bool = True
     LOG_LEVEL: str = "DEBUG"
@@ -212,6 +223,7 @@ class DevelopmentSettings(BaseServiceSettings):
 class TestingSettings(BaseServiceSettings):
     """Testing environment defaults."""
 
+    _FIXED_ENV: ClassVar[Environment] = Environment.TESTING
     APP_ENV: Environment = Environment.TESTING
     DEBUG: bool = True
     LOG_LEVEL: str = "WARNING"
@@ -220,6 +232,7 @@ class TestingSettings(BaseServiceSettings):
 class ProductionSettings(BaseServiceSettings):
     """Production environment defaults."""
 
+    _FIXED_ENV: ClassVar[Environment] = Environment.PRODUCTION
     APP_ENV: Environment = Environment.PRODUCTION
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"

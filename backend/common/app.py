@@ -61,7 +61,8 @@ def create_service_app(
     app = FastAPI(
         title=f"{settings.APP_NAME} - {settings.SERVICE_NAME}",
         version=settings.SERVICE_VERSION,
-        debug=settings.DEBUG,
+        # Keep Starlette debug=False so unhandled errors use our JSON handler and never leak stack traces.
+        debug=False,
         openapi_url=f"{settings.API_V1_PREFIX}/openapi.json",
         docs_url="/docs",
         redoc_url="/redoc",

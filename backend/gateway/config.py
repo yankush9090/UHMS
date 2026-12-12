@@ -16,4 +16,4 @@ class GatewaySettings(BaseServiceSettings):
 
 def get_gateway_settings() -> GatewaySettings:
     """Load and validate GatewaySettings from environment."""
-    return GatewaySettings()
+    return GatewaySettings(SERVICE_NAME="gateway")
