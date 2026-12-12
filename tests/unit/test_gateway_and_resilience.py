@@ -56,6 +56,7 @@ async def test_rabbitmq_unavailable_degrades_gracefully() -> None:
 def test_gateway_health_and_info() -> None:
     gw_settings = GatewaySettings(
         _env_file=None,
+        SERVICE_NAME="gateway",
         APP_ENV="testing",
         POSTGRES_USER="u",
         POSTGRES_PASSWORD="p",

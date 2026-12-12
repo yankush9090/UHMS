@@ -126,11 +126,12 @@ def _build_log_payload(record: logging.LogRecord) -> dict[str, Any]:
         "logger": record.name,
         "message": scrub_text(record.getMessage()),
     }
-    extra = {
-        key: redact_sensitive_data(val)
+    raw_extra = {
+        key: val
         for key, val in record.__dict__.items()
         if key not in _STANDARD_RECORD_ATTRS and key not in {"service", "correlation_id"}
     }
+    extra = redact_sensitive_data(raw_extra)
     if extra:
         payload["extra"] = extra
     if record.exc_info:

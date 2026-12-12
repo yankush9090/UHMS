@@ -33,10 +33,10 @@ NAMING_CONVENTION: dict[str, str] = {
 
 def create_schema_base(schema_name: str) -> type[DeclarativeBase]:
     """Create a DeclarativeBase bound exclusively to a single service PostgreSQL schema."""
-    metadata = MetaData(schema=schema_name, naming_convention=NAMING_CONVENTION)
+    schema_metadata = MetaData(schema=schema_name, naming_convention=NAMING_CONVENTION)
 
     class ServiceBase(DeclarativeBase):
-        metadata = metadata
+        metadata = schema_metadata
 
     return ServiceBase
 
