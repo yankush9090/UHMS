@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI
@@ -27,6 +27,8 @@ def create_service_app(
     redis_manager: RedisManager | None = None,
     rabbitmq_manager: RabbitMQManager | None = None,
     extra_health_checkers: dict[str, DependencyChecker] | None = None,
+    on_startup: Iterable[Callable[[FastAPI], Awaitable[None]]] = (),
+    on_shutdown: Iterable[Callable[[FastAPI], Awaitable[None]]] = (),
 ) -> FastAPI:
     """Create a configured FastAPI application adhering to UHMS standards."""
     configure_logging(
@@ -34,6 +36,9 @@ def create_service_app(
         level=settings.LOG_LEVEL,
         log_format=settings.LOG_FORMAT,
     )
+
+    startup_hooks = tuple(on_startup)
+    shutdown_hooks = tuple(on_shutdown)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -47,9 +52,13 @@ def create_service_app(
             await redis_manager.connect()
         if rabbitmq_manager is not None:
             await rabbitmq_manager.connect()
+        for hook in startup_hooks:
+            await hook(app)
         try:
             yield
         finally:
+            for hook in reversed(shutdown_hooks):
+                await hook(app)
             if rabbitmq_manager is not None:
                 await rabbitmq_manager.close()
             if redis_manager is not None:
