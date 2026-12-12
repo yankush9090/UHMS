@@ -37,11 +37,71 @@ class UHMSException(Exception):
 class ValidationException(UHMSException):
     """Raised for domain or input validation errors."""
 
-    def __init__(self, message: str = "Validation failed.", details: Any | None = None) -> None:
+    def __init__(
+        self,
+        message: str = "Validation failed.",
+        *,
+        status_code: int = status.HTTP_422_UNPROCESSABLE_ENTITY,
+        error_code: str = "VALIDATION_ERROR",
+        details: Any | None = None,
+    ) -> None:
         super().__init__(
             message,
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            error_code="VALIDATION_ERROR",
+            status_code=status_code,
+            error_code=error_code,
+            details=details,
+        )
+
+
+class UnauthenticatedException(UHMSException):
+    """Raised when caller credentials are missing, expired, or invalid."""
+
+    def __init__(
+        self,
+        message: str = "Authentication is required.",
+        *,
+        error_code: str = "UNAUTHENTICATED",
+        details: Any | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            error_code=error_code,
+            details=details,
+        )
+
+
+class InvalidCredentialsException(UHMSException):
+    """Raised when login credentials are invalid."""
+
+    def __init__(
+        self,
+        message: str = "Invalid credentials.",
+        *,
+        details: Any | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            error_code="INVALID_CREDENTIALS",
+            details=details,
+        )
+
+
+class ForbiddenException(UHMSException):
+    """Raised when an authenticated caller lacks permission for an operation."""
+
+    def __init__(
+        self,
+        message: str = "Operation not permitted.",
+        *,
+        error_code: str = "FORBIDDEN",
+        details: Any | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status.HTTP_403_FORBIDDEN,
+            error_code=error_code,
             details=details,
         )
 
@@ -61,11 +121,51 @@ class NotFoundException(UHMSException):
 class ConflictException(UHMSException):
     """Raised when an operation conflicts with existing state."""
 
-    def __init__(self, message: str = "Resource conflict.", details: Any | None = None) -> None:
+    def __init__(
+        self,
+        message: str = "Resource conflict.",
+        *,
+        error_code: str = "CONFLICT",
+        details: Any | None = None,
+    ) -> None:
         super().__init__(
             message,
             status_code=status.HTTP_409_CONFLICT,
-            error_code="CONFLICT",
+            error_code=error_code,
+            details=details,
+        )
+
+
+class AccountLockedException(UHMSException):
+    """Raised when an account is temporarily locked due to failed attempts."""
+
+    def __init__(
+        self,
+        message: str = "Account is temporarily locked. Please try again later.",
+        *,
+        details: Any | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status.HTTP_423_LOCKED,
+            error_code="ACCOUNT_LOCKED",
+            details=details,
+        )
+
+
+class RateLimitedException(UHMSException):
+    """Raised when a caller exceeds configured rate limits."""
+
+    def __init__(
+        self,
+        message: str = "Too many requests. Please try again later.",
+        *,
+        details: Any | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            error_code="RATE_LIMITED",
             details=details,
         )
 
@@ -82,6 +182,24 @@ class DatabaseException(UHMSException):
             message,
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             error_code="DATABASE_ERROR",
+            details=details,
+        )
+
+
+class ServiceUnavailableException(UHMSException):
+    """Raised when a required security or runtime dependency is unavailable (fail closed)."""
+
+    def __init__(
+        self,
+        message: str = "Required security dependency is unavailable.",
+        *,
+        error_code: str = "AUTH_DEPENDENCY_UNAVAILABLE",
+        details: Any | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            error_code=error_code,
             details=details,
         )
 

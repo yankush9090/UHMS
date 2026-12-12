@@ -6,6 +6,7 @@ import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import MetaData, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -19,6 +20,7 @@ from sqlalchemy.orm import DeclarativeBase
 
 from common.logging import get_logger
 from config.config import BaseServiceSettings
+from shared.context import get_actor_context
 
 logger = get_logger("uhms.database")
 
@@ -103,14 +105,32 @@ class DatabaseManager:
             logger.info("Database engine disposed", extra={"schema": self._schema})
 
     @asynccontextmanager
-    async def session(self) -> AsyncGenerator[AsyncSession, None]:
-        """Provide a transactional async session with automatic commit/rollback."""
+    async def session(
+        self,
+        *,
+        tenant_id: UUID | str | None = None,
+        user_id: UUID | str | None = None,
+    ) -> AsyncGenerator[AsyncSession, None]:
+        """Provide a transactional async session with transaction-local context and commit/rollback."""
         if self._session_factory is None:
             self.connect()
         assert self._session_factory is not None
 
+        actor = get_actor_context()
+        eff_tenant = tenant_id if tenant_id is not None else (actor.tenant_id if actor else None)
+        eff_user = user_id if user_id is not None else (actor.user_id if actor else None)
+
         async with self._session_factory() as db_session:
             try:
+                if self._settings.sqlalchemy_database_uri.startswith("postgresql"):
+                    await db_session.execute(
+                        text("SELECT set_config('app.current_tenant_id', :tid, true)"),
+                        {"tid": str(eff_tenant) if eff_tenant else ""},
+                    )
+                    await db_session.execute(
+                        text("SELECT set_config('app.current_user_id', :uid, true)"),
+                        {"uid": str(eff_user) if eff_user else ""},
+                    )
                 yield db_session
                 await db_session.commit()
             except Exception:

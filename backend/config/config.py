@@ -114,13 +114,20 @@ class BaseServiceSettings(BaseSettings):
     LOG_FORMAT: str = "json"
 
     _FIXED_ENV: ClassVar[Environment | None] = None
+    _FIXED_SERVICE_NAME: ClassVar[str | None] = None
+    _FIXED_POSTGRES_SCHEMA: ClassVar[str | None] = None
 
     @model_validator(mode="before")
     @classmethod
     def _apply_fixed_environment(cls, data: Any) -> Any:
-        """Keep explicit environment subclasses bound to their target environment."""
-        if cls._FIXED_ENV is not None and isinstance(data, dict):
-            data["APP_ENV"] = cls._FIXED_ENV
+        """Keep explicit environment/service subclasses bound to their identity."""
+        if isinstance(data, dict):
+            if cls._FIXED_ENV is not None:
+                data["APP_ENV"] = cls._FIXED_ENV
+            if cls._FIXED_SERVICE_NAME is not None:
+                data["SERVICE_NAME"] = cls._FIXED_SERVICE_NAME
+            if cls._FIXED_POSTGRES_SCHEMA is not None:
+                data["POSTGRES_SCHEMA"] = cls._FIXED_POSTGRES_SCHEMA
         return data
 
     @field_validator("CORS_ORIGINS", "CORS_ALLOW_METHODS", "CORS_ALLOW_HEADERS", mode="before")
