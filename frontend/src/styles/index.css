@@ -1,0 +1,28 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --uhms-primary: #1d4ed8;
+    --uhms-secondary: #0f766e;
+    --uhms-bg: #f8fafc;
+    --uhms-surface: #ffffff;
+    --uhms-border: #e2e8f0;
+  }
+
+  html {
+    font-size: 16px;
+  }
+
+  body {
+    background-color: var(--uhms-bg);
+    color: #0f172a;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  :focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
+}
