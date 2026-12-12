@@ -118,6 +118,75 @@ services:
     networks:
       - uhms-network
 
+  auth-migrate:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: uhms-auth-migrate
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      SERVICE_NAME: auth
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_SCHEMA: auth
+      REDIS_ENABLED: "false"
+      RABBITMQ_ENABLED: "false"
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD:?AUTH_DB_PASSWORD must be set in .env}
+    command: ["alembic", "-c", "/app/services/auth/alembic.ini", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - uhms-network
+
+  auth-service:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: uhms-auth-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SERVICE_NAME: auth
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${AUTH_DB_USER:-svc_auth}
+      POSTGRES_PASSWORD: ${AUTH_DB_PASSWORD:?AUTH_DB_PASSWORD must be set in .env}
+      POSTGRES_SCHEMA: auth
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      PORT: 8000
+    command: ["uvicorn", "services.auth.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "${AUTH_SERVICE_PORT:-8001}:8000"
+    depends_on:
+      auth-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - uhms-network
+
   gateway:
     build:
       context: .
@@ -128,15 +197,22 @@ services:
       - .env
     environment:
       SERVICE_NAME: gateway
-      REDIS_ENABLED: "false"
+      REDIS_ENABLED: "true"
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
       RABBITMQ_ENABLED: "false"
       BASE_SERVICE_URL: http://base-service:8000
+      AUTH_SERVICE_URL: http://auth-service:8000
       PORT: 8000
     command: ["uvicorn", "gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "${GATEWAY_PORT:-8080}:8000"
     depends_on:
       base-service:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     healthcheck:
       test:
