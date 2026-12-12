@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uhms-backend-base"
+version = "0.1.0"
+description = "UHMS Backend Microservices Foundation (BASE)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["backend"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "unit: fast isolated unit tests without external infrastructure",
+    "integration: tests requiring PostgreSQL, Redis, or RabbitMQ connectivity",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["backend", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

@@ -1,0 +1,21 @@
+-- =============================================================================
+-- UHMS PostgreSQL Foundation Schema Initialization
+-- =============================================================================
+-- Convention:
+--   All UHMS microservices share one PostgreSQL cluster/database during base
+--   development, while each service strictly owns a dedicated PostgreSQL schema
+--   and its own isolated Alembic version table (<schema>.alembic_version).
+--
+--   Only the 'base' schema is created in this foundation branch.
+--   Future feature branches will create and migrate their own schemas:
+--     - auth          (authentication & identity service)
+--     - tenant        (hospital & branch management service)
+--     - patient       (patient registry service)
+--     - appointment   (scheduling & appointments service)
+--     - billing       (invoicing & payments service)
+--     - pharmacy      (inventory & dispensing service)
+--     - notification  (messaging & alerts service)
+--     - ai            (clinical/operational AI service)
+-- =============================================================================
+
+CREATE SCHEMA IF NOT EXISTS base;
