@@ -16,6 +16,8 @@ from common.security import (
     encode_eddsa_jwt,
     generate_ed25519_keypair,
     load_ed25519_private_key,
+    mint_tenant_context_token,
+    verify_actor_assertion,
 )
 from gateway.config import GatewaySettings
 from gateway.main import create_gateway_app
@@ -28,13 +30,18 @@ class _InMemoryRedisClient:
 
     def __init__(self) -> None:
         self.revoked: set[str] = set()
+        self.kv: dict[str, str] = {}
         self.counters: dict[str, int] = {}
 
     async def exists(self, key: str) -> int:
-        return 1 if key in self.revoked else 0
+        return 1 if (key in self.revoked or key in self.kv) else 0
 
-    async def setex(self, key: str, _ttl: int, _val: str) -> None:
+    async def mget(self, keys: list[str]) -> list[str | None]:
+        return [self.kv.get(k) or ("1" if k in self.revoked else None) for k in keys]
+
+    async def setex(self, key: str, _ttl: int, val: str) -> None:
         self.revoked.add(key)
+        self.kv[key] = val
 
     async def eval(self, _script: str, _numkeys: int, key: str, _window: str) -> int:
         self.counters[key] = self.counters.get(key, 0) + 1
@@ -306,3 +313,131 @@ def test_gateway_preserves_upstream_error_responses_blocks_internal_and_fails_cl
         r_503 = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
         assert r_503.status_code == 503
         assert r_503.json()["error"]["code"] == "AUTH_DEPENDENCY_UNAVAILABLE"
+
+
+def test_gateway_tenant_route_classification_separate_jwks_and_fail_closed() -> None:
+    uid, sid = uuid4(), uuid4()
+    tid, bid = uuid4(), uuid4()
+    token, auth_store = _mint_test_access_token(user_id=str(uid), session_id=str(sid))
+
+    t_priv_pem, _ = generate_ed25519_keypair()
+    t_priv = load_ed25519_private_key(t_priv_pem)
+    tenant_store = JWKSKeyStore(static_keys={"tenant-ed25519-v1": t_priv.public_key()})
+    gw_priv_pem, _ = generate_ed25519_keypair()
+    gw_priv = load_ed25519_private_key(gw_priv_pem)
+
+    tctx, jti = mint_tenant_context_token(
+        user_id=uid,
+        session_id=sid,
+        tenant_id=tid,
+        branch_id=bid,
+        membership_version=1,
+        hospital_version=1,
+        branch_version=1,
+        private_key=t_priv,
+        kid="tenant-ed25519-v1",
+    )
+
+    captured_assertions: list[str] = []
+    verify_calls: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/internal/v1/tenant/context/verify":
+            verify_calls.append({"headers": dict(request.headers)})
+            if verify_calls[-1].get("fail"):
+                return httpx.Response(403, json={"success": False, "error": {"code": "TENANT_CONTEXT_REVOKED", "message": "Revoked"}})
+            return httpx.Response(200, json={"success": True, "data": {"valid": True, "all_branches": False, "is_bootstrap_owner": True, "membership_version": 1}})
+        # Raw X-Tenant-Context and spoofed identity headers must always be stripped upstream
+        assert "x-tenant-context" not in request.headers
+        assert request.headers.get("x-tenant-id") is None
+        if "x-actor-assertion" in request.headers:
+            captured_assertions.append(request.headers["x-actor-assertion"].split(" ", 1)[1])
+        return httpx.Response(200, json={"success": True, "data": {"path": request.url.path}})
+
+    fake_redis = _FakeRedisManager(enabled=True, available=True)
+    redis_client = fake_redis.get_client()
+    assert redis_client is not None
+    redis_client.kv[f"tctx:issued:{jti}"] = "active"
+    redis_client.kv[f"tctx:tenant_gate:{tid}"] = "min_ver:1"
+    redis_client.kv[f"tctx:gate:{tid}:{uid}"] = "min_ver:1"
+    redis_client.kv[f"tctx:branch_gate:{bid}"] = "min_ver:1"
+    settings = _gateway_settings()
+    settings.REDIS_ENABLED = True
+    settings.GATEWAY_SERVICE_PRIVATE_KEY_PEM = gw_priv_pem
+
+    app = create_gateway_app(
+        settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        jwks_store=auth_store,
+        tenant_jwks_store=tenant_store,
+        redis_manager=fake_redis,  # type: ignore[arg-type]
+    )
+
+    with TestClient(app) as client:
+        # 1. Public Tenant JWKS does not require JWT
+        assert client.get("/api/v1/tenant/.well-known/jwks.json").status_code == 200
+        # 2. Internal tenant routes blocked
+        assert client.post("/api/v1/internal/v1/tenant/hospitals", headers={"Authorization": f"Bearer {token}"}).status_code == 404
+        # 3. Authenticated global tenant routes work without X-Tenant-Context
+        assert client.get("/api/v1/tenant/my-tenants", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+        # 4. Tenant-scoped routes fail closed with 403 when X-Tenant-Context is omitted
+        r_missing = client.get("/api/v1/tenant/current", headers={"Authorization": f"Bearer {token}"})
+        assert r_missing.status_code == 403
+        assert r_missing.json()["error"]["code"] == "TENANT_CONTEXT_REQUIRED"
+        # 5. Valid X-Tenant-Context propagates tenant_id & branch_id inside signed X-Actor-Assertion
+        r_ok = client.get(
+            "/api/v1/tenant/current",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Tenant-Context": tctx,
+                "X-Tenant-ID": str(uuid4()),
+            },
+        )
+        assert r_ok.status_code == 200
+        verified = verify_actor_assertion(
+            captured_assertions[-1],
+            target_service="tenant",
+            public_keys={settings.GATEWAY_SERVICE_KEY_ID: gw_priv.public_key()},
+        )
+        assert verified.tenant_id == tid
+        assert verified.branch_id == bid
+        # 6. Cross-JWKS misuse rejected (Auth JWT submitted as X-Tenant-Context)
+        r_cross = client.get(
+            "/api/v1/tenant/current",
+            headers={"Authorization": f"Bearer {token}", "X-Tenant-Context": token},
+        )
+        assert r_cross.status_code == 401
+        # 7. Path normalization blocks double-slash internal bypass & enforces tenant context on trailing/double slashes
+        assert client.post("/api/v1//internal//v1/tenant/hospitals", headers={"Authorization": f"Bearer {token}"}).status_code == 404
+        assert client.get("/api/v1/tenant//current/", headers={"Authorization": f"Bearer {token}"}).status_code == 403
+        # 8. Authenticated global route ignores spoofed X-Tenant-Context and strips it
+        assert client.get("/api/v1/tenant//my-tenants/", headers={"Authorization": f"Bearer {token}", "X-Tenant-Context": tctx}).status_code == 200
+        global_verified = verify_actor_assertion(
+            captured_assertions[-1],
+            target_service="tenant",
+            public_keys={settings.GATEWAY_SERVICE_KEY_ID: gw_priv.public_key()},
+        )
+        assert global_verified.tenant_id is None
+        assert global_verified.branch_id is None
+        # 8b. When Redis loses gate keys, Gateway calls signed internal /context/verify
+        assert len(verify_calls) == 0
+        redis_client.kv.clear()
+        redis_client.revoked.clear()
+        r_miss_ok = client.get(
+            "/api/v1/tenant/current",
+            headers={"Authorization": f"Bearer {token}", "X-Tenant-Context": tctx},
+        )
+        assert r_miss_ok.status_code == 200
+        assert len(verify_calls) == 1
+        assert "x-service-authorization" in verify_calls[0]["headers"]  # type: ignore[operator]
+
+    # 9. Missing tenant_jwks_store fails closed (never falls back to Auth JWKS store)
+    app_no_tstore = create_gateway_app(
+        settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        jwks_store=auth_store,
+        redis_manager=fake_redis,  # type: ignore[arg-type]
+    )
+    app_no_tstore.state.tenant_jwks_store = None
+    with TestClient(app_no_tstore) as client:
+        assert client.get("/api/v1/tenant/current", headers={"Authorization": f"Bearer {token}", "X-Tenant-Context": tctx}).status_code == 502

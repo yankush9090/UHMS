@@ -187,6 +187,83 @@ services:
     networks:
       - uhms-network
 
+  tenant-migrate:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: uhms-tenant-migrate
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      SERVICE_NAME: tenant
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_SCHEMA: tenant
+      REDIS_ENABLED: "false"
+      RABBITMQ_ENABLED: "false"
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      TENANT_RUNTIME_DB_USER: ${TENANT_RUNTIME_DB_USER:-svc_tenant_runtime}
+      TENANT_RUNTIME_DB_PASSWORD: ${TENANT_RUNTIME_DB_PASSWORD:?TENANT_RUNTIME_DB_PASSWORD must be set in .env}
+      TENANT_INTERNAL_DB_USER: ${TENANT_INTERNAL_DB_USER:-svc_tenant_internal}
+      TENANT_INTERNAL_DB_PASSWORD: ${TENANT_INTERNAL_DB_PASSWORD:?TENANT_INTERNAL_DB_PASSWORD must be set in .env}
+    command: ["alembic", "-c", "/app/services/tenant/alembic.ini", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - uhms-network
+
+  tenant-service:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: uhms-tenant-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SERVICE_NAME: tenant
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${TENANT_RUNTIME_DB_USER:-svc_tenant_runtime}
+      POSTGRES_PASSWORD: ${TENANT_RUNTIME_DB_PASSWORD:?TENANT_RUNTIME_DB_PASSWORD must be set in .env}
+      POSTGRES_SCHEMA: tenant
+      TENANT_RUNTIME_DB_USER: ${TENANT_RUNTIME_DB_USER:-svc_tenant_runtime}
+      TENANT_RUNTIME_DB_PASSWORD: ${TENANT_RUNTIME_DB_PASSWORD:?TENANT_RUNTIME_DB_PASSWORD must be set in .env}
+      TENANT_INTERNAL_DB_USER: ${TENANT_INTERNAL_DB_USER:-svc_tenant_internal}
+      TENANT_INTERNAL_DB_PASSWORD: ${TENANT_INTERNAL_DB_PASSWORD:?TENANT_INTERNAL_DB_PASSWORD must be set in .env}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      AUTH_SERVICE_URL: http://auth-service:8000
+      PORT: 8000
+    command: ["uvicorn", "services.tenant.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "${TENANT_SERVICE_PORT:-8002}:8000"
+    depends_on:
+      tenant-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - uhms-network
+
   gateway:
     build:
       context: .
@@ -203,6 +280,7 @@ services:
       RABBITMQ_ENABLED: "false"
       BASE_SERVICE_URL: http://base-service:8000
       AUTH_SERVICE_URL: http://auth-service:8000
+      TENANT_SERVICE_URL: http://tenant-service:8000
       PORT: 8000
     command: ["uvicorn", "gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
@@ -211,6 +289,8 @@ services:
       base-service:
         condition: service_healthy
       auth-service:
+        condition: service_healthy
+      tenant-service:
         condition: service_healthy
       redis:
         condition: service_healthy

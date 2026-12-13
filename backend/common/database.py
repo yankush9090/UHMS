@@ -46,9 +46,15 @@ def create_schema_base(schema_name: str) -> type[DeclarativeBase]:
 class DatabaseManager:
     """Manages async PostgreSQL connection pooling, transactions, and health checks."""
 
-    def __init__(self, settings: BaseServiceSettings) -> None:
+    def __init__(
+        self,
+        settings: BaseServiceSettings,
+        *,
+        allow_internal_service: bool = True,
+    ) -> None:
         self._settings = settings
         self._schema = settings.POSTGRES_SCHEMA
+        self._allow_internal_service = allow_internal_service
         self._engine: AsyncEngine | None = None
         self._session_factory: async_sessionmaker[AsyncSession] | None = None
 
@@ -110,8 +116,13 @@ class DatabaseManager:
         *,
         tenant_id: UUID | str | None = None,
         user_id: UUID | str | None = None,
+        internal_service: bool = False,
     ) -> AsyncGenerator[AsyncSession, None]:
         """Provide a transactional async session with transaction-local context and commit/rollback."""
+        if internal_service and not self._allow_internal_service:
+            raise RuntimeError(
+                "Internal service session requested on a restricted runtime DatabaseManager pool."
+            )
         if self._session_factory is None:
             self.connect()
         assert self._session_factory is not None
@@ -130,6 +141,10 @@ class DatabaseManager:
                     await db_session.execute(
                         text("SELECT set_config('app.current_user_id', :uid, true)"),
                         {"uid": str(eff_user) if eff_user else ""},
+                    )
+                    await db_session.execute(
+                        text("SELECT set_config('app.internal_service', :isvc, true)"),
+                        {"isvc": "true" if internal_service else ""},
                     )
                 yield db_session
                 await db_session.commit()

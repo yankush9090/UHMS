@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -37,6 +38,7 @@ logger = get_logger("uhms.security")
 ALLOWED_JWT_ALGORITHMS = ["EdDSA"]
 SERVICE_TOKEN_HEADER = "X-Service-Authorization"
 ACTOR_ASSERTION_HEADER = "X-Actor-Assertion"
+TENANT_CONTEXT_HEADER = "X-Tenant-Context"
 RESERVED_INTERNAL_HEADERS = frozenset(
     {
         "x-user-id",
@@ -47,6 +49,7 @@ RESERVED_INTERNAL_HEADERS = frozenset(
         "x-service-authorization",
         "x-actor-assertion",
         "x-internal-actor",
+        "x-tenant-context",
     }
 )
 
@@ -178,6 +181,9 @@ def decode_eddsa_jwt(
 
     if payload.get("token_type") != expected_token_type:
         raise UnauthenticatedException("Invalid token type.")
+    iat_raw = payload.get("iat")
+    if iat_raw is not None and int(iat_raw) > int(datetime.now(UTC).timestamp()) + 30:
+        raise UnauthenticatedException("Token issued-at timestamp is invalid.")
     return payload
 
 
@@ -457,6 +463,473 @@ def _require_redis_client(redis_manager: RedisManager | None) -> Any:
     if client is None:
         raise ServiceUnavailableException("Required Redis security store is unavailable.")
     return client
+
+
+async def _redis_setex(
+    redis_manager: RedisManager | None,
+    *,
+    key: str,
+    value: str,
+    ttl_seconds: int,
+    detail: str = "Security state store unavailable.",
+) -> None:
+    """Write a security gate/revocation key in Redis; fails closed on Redis error."""
+    client = _require_redis_client(redis_manager)
+    try:
+        await client.setex(key, max(1, ttl_seconds), value)
+    except (RedisError, OSError, TimeoutError) as exc:
+        logger.error("Failed to write security key to Redis", extra={"error_type": type(exc).__name__})
+        raise ServiceUnavailableException(detail) from exc
+
+
+async def _redis_mget(
+    redis_manager: RedisManager | None,
+    keys: list[str],
+    *,
+    detail: str = "Security state store unavailable.",
+) -> list[str | None]:
+    """Batch-read security gate keys from Redis; fails closed on Redis error."""
+    client = _require_redis_client(redis_manager)
+    try:
+        raw_values = await client.mget(keys)
+    except (RedisError, OSError, TimeoutError) as exc:
+        logger.error("Failed to read security keys from Redis", extra={"error_type": type(exc).__name__})
+        raise ServiceUnavailableException(detail) from exc
+    result: list[str | None] = []
+    for item in raw_values:
+        if item is None:
+            result.append(None)
+        elif isinstance(item, bytes):
+            result.append(item.decode("utf-8"))
+        else:
+            result.append(str(item))
+    return result
+
+
+def mint_tenant_context_token(
+    *,
+    user_id: UUID,
+    session_id: UUID,
+    tenant_id: UUID,
+    branch_id: UUID | None,
+    membership_version: int,
+    hospital_version: int = 1,
+    branch_version: int = 0,
+    private_key: Ed25519PrivateKey,
+    kid: str,
+    issuer: str = "uhms-tenant",
+    audience: str = "uhms-gateway",
+    ttl_seconds: int = 900,
+) -> tuple[str, UUID]:
+    """Mint a short-lived EdDSA TenantContextToken bound to exact user, session, and versions."""
+    now = datetime.now(UTC)
+    jti = uuid4()
+    claims: dict[str, Any] = {
+        "iss": issuer,
+        "aud": audience,
+        "sub": str(user_id),
+        "sid": str(session_id),
+        "tenant_id": str(tenant_id),
+        "branch_id": str(branch_id) if branch_id is not None else None,
+        "ver": int(membership_version),
+        "h_ver": int(hospital_version),
+        "b_ver": int(branch_version) if branch_id is not None else 0,
+        "jti": str(jti),
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(seconds=ttl_seconds)).timestamp()),
+        "token_type": "tenant_context",
+    }
+    return encode_eddsa_jwt(claims, private_key=private_key, kid=kid), jti
+
+
+AuthoritativeContextVerifier = Callable[..., Awaitable[None]]
+
+
+def _parse_min_ver_gate(raw_val: str | None) -> tuple[bool, int | None]:
+    """Parse `(is_revoked, min_version)` from a Redis gate value; corrupt formats fail closed."""
+    if raw_val is None:
+        return False, None
+    if raw_val == "revoked":
+        return True, None
+    if raw_val.startswith("min_ver:"):
+        try:
+            ver = int(raw_val.split(":", 1)[1])
+            return (False, ver) if ver >= 1 else (True, None)
+        except ValueError:
+            return True, None
+    return True, None
+
+
+def _check_min_ver_gate(
+    raw_val: str | None,
+    *,
+    token_ver: int,
+    inactive_code: str,
+    inactive_msg: str,
+    stale_msg: str,
+) -> bool:
+    """Validate an individual Redis version gate. Returns True on cache miss (`raw_val is None`)."""
+    if raw_val is None:
+        return True
+    revoked, min_ver = _parse_min_ver_gate(raw_val)
+    if revoked or min_ver is None:
+        raise ForbiddenException(inactive_msg, error_code=inactive_code)
+    if token_ver < min_ver:
+        raise ForbiddenException(stale_msg, error_code="TENANT_CONTEXT_STALE")
+    return False
+
+
+async def read_context_gates(
+    redis_manager: RedisManager | None,
+    *,
+    tenant_id: UUID | str,
+    user_id: UUID | str,
+    branch_id: UUID | str | None = None,
+) -> tuple[bool, int | None, bool, bool]:
+    """Read membership, tenant, and optional branch Redis gates in one batch; fails closed.
+
+    Returns `(member_revoked, member_min_ver, tenant_revoked, branch_revoked)`.
+    """
+    keys = [
+        f"tctx:gate:{tenant_id}:{user_id}",
+        f"tctx:tenant_gate:{tenant_id}",
+    ]
+    if branch_id is not None:
+        keys.append(f"tctx:branch_gate:{branch_id}")
+
+    values = await _redis_mget(
+        redis_manager,
+        keys,
+        detail="Tenant context revocation store unavailable.",
+    )
+    raw_member, raw_tenant = values[0], values[1]
+    raw_branch = values[2] if branch_id is not None else None
+
+    member_revoked, member_min_ver = _parse_min_ver_gate(raw_member)
+    tenant_revoked, _ = _parse_min_ver_gate(raw_tenant)
+    branch_revoked, _ = _parse_min_ver_gate(raw_branch)
+    return member_revoked, member_min_ver, tenant_revoked, branch_revoked
+
+
+async def read_membership_gate(
+    redis_manager: RedisManager | None,
+    *,
+    tenant_id: UUID | str,
+    user_id: UUID | str,
+) -> tuple[bool, int | None]:
+    """Read `(is_revoked, min_version)` for a `(tenant_id, user_id)` gate; fails closed."""
+    val = (
+        await _redis_mget(
+            redis_manager,
+            [f"tctx:gate:{tenant_id}:{user_id}"],
+            detail="Tenant membership revocation store unavailable.",
+        )
+    )[0]
+    return _parse_min_ver_gate(val)
+
+
+async def set_membership_gate_revoked(
+    redis_manager: RedisManager | None,
+    *,
+    tenant_id: UUID | str,
+    user_id: UUID | str,
+    ttl_seconds: int,
+) -> None:
+    await _redis_setex(
+        redis_manager,
+        key=f"tctx:gate:{tenant_id}:{user_id}",
+        value="revoked",
+        ttl_seconds=ttl_seconds,
+        detail="Tenant membership revocation store unavailable.",
+    )
+
+
+async def set_membership_gate_min_ver(
+    redis_manager: RedisManager | None,
+    *,
+    tenant_id: UUID | str,
+    user_id: UUID | str,
+    min_version: int,
+    ttl_seconds: int,
+) -> None:
+    await _redis_setex(
+        redis_manager,
+        key=f"tctx:gate:{tenant_id}:{user_id}",
+        value=f"min_ver:{int(min_version)}",
+        ttl_seconds=ttl_seconds,
+        detail="Tenant membership version store unavailable.",
+    )
+
+
+async def set_tenant_gate(
+    redis_manager: RedisManager | None,
+    *,
+    tenant_id: UUID | str,
+    min_version: int | None,
+    ttl_seconds: int,
+) -> None:
+    value = "revoked" if min_version is None else f"min_ver:{int(min_version)}"
+    await _redis_setex(
+        redis_manager,
+        key=f"tctx:tenant_gate:{tenant_id}",
+        value=value,
+        ttl_seconds=ttl_seconds,
+        detail="Tenant lifecycle revocation store unavailable.",
+    )
+
+
+async def set_branch_gate(
+    redis_manager: RedisManager | None,
+    *,
+    branch_id: UUID | str,
+    min_version: int | None,
+    ttl_seconds: int,
+) -> None:
+    value = "revoked" if min_version is None else f"min_ver:{int(min_version)}"
+    await _redis_setex(
+        redis_manager,
+        key=f"tctx:branch_gate:{branch_id}",
+        value=value,
+        ttl_seconds=ttl_seconds,
+        detail="Branch lifecycle revocation store unavailable.",
+    )
+
+
+async def set_issued_context_token(
+    redis_manager: RedisManager | None,
+    *,
+    jti: UUID | str,
+    ttl_seconds: int,
+) -> None:
+    await _redis_setex(
+        redis_manager,
+        key=f"tctx:issued:{jti}",
+        value="active",
+        ttl_seconds=ttl_seconds,
+        detail="Tenant context registry store unavailable.",
+    )
+
+
+async def clear_issued_context_token(
+    redis_manager: RedisManager | None,
+    *,
+    jti: UUID | str,
+) -> None:
+    client = _require_redis_client(redis_manager)
+    try:
+        await client.delete(f"tctx:issued:{jti}")
+    except (RedisError, OSError, TimeoutError) as exc:
+        raise ServiceUnavailableException(
+            "Tenant context revocation store unavailable."
+        ) from exc
+
+
+async def populate_context_gates(
+    redis_manager: RedisManager | None,
+    *,
+    jti: UUID | str | None,
+    tenant_id: UUID | str,
+    user_id: UUID | str,
+    membership_version: int,
+    hospital_version: int,
+    branch_id: UUID | str | None,
+    branch_version: int | None,
+    gate_ttl_seconds: int,
+    issued_ttl_seconds: int,
+) -> None:
+    """Populate positive Redis context gates atomically after PostgreSQL authorization succeeds."""
+    await set_tenant_gate(
+        redis_manager,
+        tenant_id=tenant_id,
+        min_version=hospital_version,
+        ttl_seconds=gate_ttl_seconds,
+    )
+    await set_membership_gate_min_ver(
+        redis_manager,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        min_version=membership_version,
+        ttl_seconds=gate_ttl_seconds,
+    )
+    if branch_id is not None and branch_version is not None:
+        await set_branch_gate(
+            redis_manager,
+            branch_id=branch_id,
+            min_version=branch_version,
+            ttl_seconds=gate_ttl_seconds,
+        )
+    if jti is not None:
+        await set_issued_context_token(
+            redis_manager,
+            jti=jti,
+            ttl_seconds=issued_ttl_seconds,
+        )
+
+
+async def revoke_tenant_context_jti(
+    redis_manager: RedisManager | None,
+    *,
+    jti: UUID | str,
+    ttl_seconds: int,
+) -> None:
+    await clear_issued_context_token(redis_manager, jti=jti)
+    await _redis_setex(
+        redis_manager,
+        key=f"revoked:tctx:{jti}",
+        value="1",
+        ttl_seconds=ttl_seconds,
+        detail="Tenant context revocation store unavailable.",
+    )
+
+
+async def validate_tenant_context_token(
+    token: str,
+    *,
+    actor: ActorContext,
+    key_store: JWKSKeyStore,
+    redis_manager: RedisManager | None,
+    issuer: str = "uhms-tenant",
+    audience: str = "uhms-gateway",
+    http_client: httpx.AsyncClient | None = None,
+    authoritative_verifier: AuthoritativeContextVerifier | None = None,
+) -> ActorContext:
+    """Validate EdDSA X-Tenant-Context token, session binding, and positive/authoritative Redis gates."""
+    if actor.actor_type != "user" or actor.user_id is None or actor.session_id is None:
+        raise UnauthenticatedException("Authenticated user session is required for tenant context.")
+
+    try:
+        header = jwt.get_unverified_header(token)
+    except InvalidTokenError as exc:
+        raise ForbiddenException("Invalid tenant context token.", error_code="TENANT_CONTEXT_INVALID") from exc
+
+    kid = header.get("kid")
+    if header.get("alg") != "EdDSA" or not isinstance(kid, str) or not kid:
+        raise ForbiddenException(
+            "Unsupported or missing tenant context signature metadata.",
+            error_code="TENANT_CONTEXT_INVALID",
+        )
+
+    public_key = await key_store.get_key(kid, client=http_client)
+    try:
+        payload = decode_eddsa_jwt(
+            token,
+            public_key=public_key,
+            issuer=issuer,
+            audience=audience,
+            expected_token_type="tenant_context",
+            required_claims=(
+                "exp",
+                "iat",
+                "sub",
+                "sid",
+                "iss",
+                "aud",
+                "jti",
+                "token_type",
+                "tenant_id",
+                "ver",
+                "h_ver",
+                "b_ver",
+            ),
+        )
+    except UnauthenticatedException as exc:
+        raise ForbiddenException(exc.message, error_code="TENANT_CONTEXT_INVALID") from exc
+
+    try:
+        tok_user_id = UUID(str(payload["sub"]))
+        tok_session_id = UUID(str(payload["sid"]))
+        tenant_id = UUID(str(payload["tenant_id"]))
+        raw_branch = payload.get("branch_id")
+        branch_id = UUID(str(raw_branch)) if raw_branch is not None else None
+        jti = UUID(str(payload["jti"]))
+        ver = int(payload["ver"])
+        h_ver = int(payload["h_ver"])
+        b_ver = int(payload["b_ver"])
+        token_exp = int(payload["exp"])
+    except (ValueError, TypeError) as exc:
+        raise ForbiddenException("Malformed tenant context claims.", error_code="TENANT_CONTEXT_INVALID") from exc
+
+    if ver < 1 or h_ver < 1 or (branch_id is None and b_ver != 0) or (branch_id is not None and b_ver < 1):
+        raise ForbiddenException("Invalid tenant context version claims.", error_code="TENANT_CONTEXT_INVALID")
+
+    if tok_user_id != actor.user_id or tok_session_id != actor.session_id:
+        raise ForbiddenException(
+            "Tenant context does not match authenticated user session.",
+            error_code="TENANT_CONTEXT_MISMATCH",
+        )
+
+    keys = [
+        f"revoked:tctx:{jti}",
+        f"tctx:issued:{jti}",
+        f"tctx:tenant_gate:{tenant_id}",
+        f"tctx:gate:{tenant_id}:{actor.user_id}",
+    ]
+    if branch_id is not None:
+        keys.append(f"tctx:branch_gate:{branch_id}")
+
+    values = await _redis_mget(
+        redis_manager,
+        keys,
+        detail="Tenant context revocation store unavailable.",
+    )
+    revoked_jti, issued_jti, tenant_gate, member_gate = values[0], values[1], values[2], values[3]
+    branch_gate = values[4] if branch_id is not None else None
+
+    if revoked_jti is not None:
+        raise ForbiddenException("Tenant context token has been revoked.", error_code="TENANT_CONTEXT_REVOKED")
+    if issued_jti is not None and issued_jti != "active":
+        raise ForbiddenException("Tenant context token is invalid.", error_code="TENANT_CONTEXT_INVALID")
+
+    miss_tenant = _check_min_ver_gate(
+        tenant_gate,
+        token_ver=h_ver,
+        inactive_code="TENANT_INACTIVE_OR_SUSPENDED",
+        inactive_msg="Hospital tenant is inactive or suspended.",
+        stale_msg="Tenant context predates lifecycle reactivation and must be re-selected.",
+    )
+    miss_branch = False
+    if branch_id is not None:
+        miss_branch = _check_min_ver_gate(
+            branch_gate,
+            token_ver=b_ver,
+            inactive_code="BRANCH_INACTIVE",
+            inactive_msg="Selected hospital branch is inactive.",
+            stale_msg="Tenant context predates branch reactivation and must be re-selected.",
+        )
+    miss_member = _check_min_ver_gate(
+        member_gate,
+        token_ver=ver,
+        inactive_code="MEMBERSHIP_REVOKED",
+        inactive_msg="Tenant membership has been revoked.",
+        stale_msg="Tenant context version is stale and must be re-selected.",
+    )
+
+    if issued_jti is None or miss_tenant or miss_branch or miss_member:
+        if authoritative_verifier is None:
+            raise ForbiddenException(
+                "Tenant context state could not be verified.",
+                error_code="TENANT_CONTEXT_UNVERIFIED",
+            )
+        await authoritative_verifier(
+            user_id=actor.user_id,
+            tenant_id=tenant_id,
+            branch_id=branch_id,
+            jti=jti,
+            membership_version=ver,
+            hospital_version=h_ver,
+            branch_version=b_ver,
+            token_exp=token_exp,
+        )
+
+    return ActorContext(
+        user_id=actor.user_id,
+        session_id=actor.session_id,
+        actor_type=actor.actor_type,
+        service_name=actor.service_name,
+        tenant_id=tenant_id,
+        branch_id=branch_id,
+        correlation_id=actor.correlation_id,
+    )
 
 
 async def revoke_session_in_redis(

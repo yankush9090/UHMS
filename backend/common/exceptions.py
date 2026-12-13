@@ -109,11 +109,17 @@ class ForbiddenException(UHMSException):
 class NotFoundException(UHMSException):
     """Raised when a requested resource cannot be found."""
 
-    def __init__(self, message: str = "Resource not found.", details: Any | None = None) -> None:
+    def __init__(
+        self,
+        message: str = "Resource not found.",
+        details: Any | None = None,
+        *,
+        error_code: str = "NOT_FOUND",
+    ) -> None:
         super().__init__(
             message,
             status_code=status.HTTP_404_NOT_FOUND,
-            error_code="NOT_FOUND",
+            error_code=error_code,
             details=details,
         )
 

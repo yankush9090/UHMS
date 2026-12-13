@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 from fastapi import APIRouter, Request, Response, status
 from pydantic import BaseModel
 
 from common.exceptions import (
     ExternalServiceException,
+    ForbiddenException,
     NotFoundException,
     UHMSException,
     ValidationException,
@@ -18,11 +21,13 @@ from common.security import (
     ACTOR_ASSERTION_HEADER,
     RESERVED_INTERNAL_HEADERS,
     SERVICE_TOKEN_HEADER,
+    TENANT_CONTEXT_HEADER,
     JWKSKeyStore,
     enforce_rate_limit,
     extract_bearer_token,
     mint_actor_assertion,
     mint_service_token,
+    validate_tenant_context_token,
     validate_user_access_token,
 )
 from gateway.config import GatewaySettings
@@ -59,6 +64,15 @@ _PUBLIC_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("POST", "auth/password/forgot"),
         ("POST", "auth/password/reset"),
         ("GET", "auth/.well-known/jwks.json"),
+        ("GET", "tenant/.well-known/jwks.json"),
+    }
+)
+
+_AUTHENTICATED_GLOBAL_PATHS: frozenset[str] = frozenset(
+    {
+        "tenant/my-tenants",
+        "tenant/context/select",
+        "tenant/context/clear",
     }
 )
 
@@ -82,16 +96,33 @@ def _is_public_route(method: str, cleaned_path: str) -> bool:
     return (method.upper(), cleaned_path) in _PUBLIC_ALLOWLIST
 
 
+def _requires_tenant_context(cleaned_path: str) -> bool:
+    """Fail-closed classification: all non-public/non-global `tenant/*` routes require X-Tenant-Context."""
+    if cleaned_path in _AUTHENTICATED_GLOBAL_PATHS:
+        return False
+    return cleaned_path == "tenant" or cleaned_path.startswith("tenant/")
+
+
+def _normalize_relative_path(path: str) -> str:
+    """Reject traversal segments and collapse duplicate/trailing slashes."""
+    raw_parts = path.split("/")
+    if any(seg in {".", ".."} for seg in raw_parts):
+        raise ValidationException("Invalid upstream request path.")
+    cleaned = "/".join(seg for seg in raw_parts if seg)
+    if not cleaned:
+        raise ValidationException("Invalid upstream request path.")
+    return cleaned
+
+
 def _resolve_upstream(path: str, settings: GatewaySettings) -> tuple[str, str, str]:
     """Resolve service name, upstream base URL, and target path from an API v1 relative path."""
-    cleaned = path.lstrip("/")
-    if not cleaned or ".." in cleaned.split("/"):
-        raise ValidationException("Invalid upstream request path.")
+    cleaned = _normalize_relative_path(path)
     if cleaned == "internal" or cleaned.startswith("internal/"):
         raise NotFoundException("Endpoint not found.")
 
     route_table: tuple[tuple[str, str, str], ...] = (
         ("auth/", "auth", settings.AUTH_SERVICE_URL),
+        ("tenant/", "tenant", settings.TENANT_SERVICE_URL),
         ("info", "base", settings.BASE_SERVICE_URL),
         ("ping", "base", settings.BASE_SERVICE_URL),
     )
@@ -180,6 +211,7 @@ async def gateway_info(request: Request) -> ApiResponse[GatewayInfo]:
         upstreams={
             "base": settings.BASE_SERVICE_URL,
             "auth": settings.AUTH_SERVICE_URL,
+            "tenant": settings.TENANT_SERVICE_URL,
         },
     )
     return success_response(
@@ -199,7 +231,7 @@ async def gateway_info(request: Request) -> ApiResponse[GatewayInfo]:
 async def proxy_api_request(path: str, request: Request) -> Response:
     """Enforce edge security and forward API v1 requests asynchronously to upstream services."""
     settings: GatewaySettings = request.app.state.settings
-    cleaned_path = path.lstrip("/")
+    cleaned_path = _normalize_relative_path(path)
 
     # Prevent gateway self-routing loops on unmatched /gateway/* subpaths.
     if cleaned_path == "gateway" or cleaned_path.startswith("gateway/"):
@@ -223,6 +255,7 @@ async def proxy_api_request(path: str, request: Request) -> Response:
     client = await _get_http_client(request, timeout_s=settings.GATEWAY_UPSTREAM_TIMEOUT_SECONDS)
     redis_manager: RedisManager | None = getattr(request.app.state, "redis_manager", None)
     key_store: JWKSKeyStore = request.app.state.jwks_store
+    tenant_key_store: JWKSKeyStore | None = getattr(request.app.state, "tenant_jwks_store", None)
     gateway_private_key = request.app.state.gateway_private_key
 
     actor = ActorContext(actor_type="anonymous", correlation_id=correlation_id)
@@ -245,6 +278,79 @@ async def proxy_api_request(path: str, request: Request) -> Response:
             audience=settings.AUTH_JWT_AUDIENCE,
             http_client=client,
         )
+        if _requires_tenant_context(cleaned_path):
+            if tenant_key_store is None:
+                raise ExternalServiceException("Tenant verification key store is unavailable.")
+            raw_tctx = (request.headers.get(TENANT_CONTEXT_HEADER) or "").strip()
+            if not raw_tctx:
+                raise ForbiddenException(
+                    "Signed X-Tenant-Context header is required for this endpoint.",
+                    error_code="TENANT_CONTEXT_REQUIRED",
+                )
+            async def _verify_tenant_context_authoritative(
+                *,
+                user_id: object,
+                tenant_id: object,
+                branch_id: object | None,
+                jti: object,
+                membership_version: int,
+                hospital_version: int,
+                branch_version: int,
+                token_exp: int,
+            ) -> None:
+                verify_service_tok = mint_service_token(
+                    caller_service="gateway",
+                    target_service="tenant",
+                    private_key=gateway_private_key,
+                    kid=settings.GATEWAY_SERVICE_KEY_ID,
+                    issuer=settings.SERVICE_TOKEN_ISSUER,
+                )
+                try:
+                    verify_resp = await client.post(
+                        f"{settings.TENANT_SERVICE_URL.rstrip('/')}/internal/v1/tenant/context/verify",
+                        headers={
+                            SERVICE_TOKEN_HEADER: f"Bearer {verify_service_tok}",
+                            CORRELATION_ID_HEADER: correlation_id,
+                        },
+                        json={
+                            "user_id": str(user_id),
+                            "tenant_id": str(tenant_id),
+                            "branch_id": str(branch_id) if branch_id is not None else None,
+                            "jti": str(jti),
+                            "membership_version": membership_version,
+                            "hospital_version": hospital_version,
+                            "branch_version": branch_version,
+                            "token_exp": token_exp,
+                        },
+                    )
+                except (httpx.TimeoutException, httpx.RequestError) as exc:
+                    raise ExternalServiceException(
+                        "Authoritative tenant verification service is unavailable."
+                    ) from exc
+                if verify_resp.status_code == status.HTTP_200_OK:
+                    return
+                if verify_resp.status_code == status.HTTP_403_FORBIDDEN:
+                    err_code = "TENANT_CONTEXT_INVALID"
+                    err_msg = "Tenant context is not active or valid."
+                    try:
+                        err_body = verify_resp.json().get("error", {})
+                        err_code = err_body.get("code") or err_code
+                        err_msg = err_body.get("message") or err_msg
+                    except ValueError:
+                        pass
+                    raise ForbiddenException(err_msg, error_code=err_code)
+                raise ExternalServiceException("Authoritative tenant verification failed.")
+
+            actor = await validate_tenant_context_token(
+                raw_tctx,
+                actor=actor,
+                key_store=tenant_key_store,
+                redis_manager=redis_manager,
+                issuer=settings.TENANT_JWT_ISSUER,
+                audience=settings.TENANT_JWT_AUDIENCE,
+                http_client=client,
+                authoritative_verifier=_verify_tenant_context_authoritative,
+            )
         request.state.actor_context = actor
 
     service_token = mint_service_token(
@@ -262,12 +368,22 @@ async def proxy_api_request(path: str, request: Request) -> Response:
         issuer=settings.ACTOR_ASSERTION_ISSUER,
     )
 
+    body_to_forward = body
+    extra_content_type: str | None = None
+    if request.method == "POST" and cleaned_path == "tenant/context/clear" and not body_to_forward:
+        raw_tctx_to_clear = (request.headers.get(TENANT_CONTEXT_HEADER) or "").strip()
+        if raw_tctx_to_clear:
+            body_to_forward = json.dumps({"tenant_context_token": raw_tctx_to_clear}).encode("utf-8")
+            extra_content_type = "application/json"
+
     headers = _filter_request_headers(
         request,
         correlation_id=correlation_id,
         service_token=service_token,
         actor_assertion=actor_assertion,
     )
+    if extra_content_type is not None:
+        headers["content-type"] = extra_content_type
 
     target_url = f"{base_url}{target_path}"
     ctx_token = set_actor_context(actor)
@@ -277,7 +393,7 @@ async def proxy_api_request(path: str, request: Request) -> Response:
             url=target_url,
             params=request.query_params,
             headers=headers,
-            content=body if body else None,
+            content=body_to_forward if body_to_forward else None,
         )
     except httpx.TimeoutException as exc:
         logger.warning(
