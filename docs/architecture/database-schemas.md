@@ -15,8 +15,8 @@ UHMS uses PostgreSQL with SQLAlchemy 2.0 (`asyncpg`) and Alembic. To enforce ser
 | Schema Name | Owning Service / Branch | Status in `base` | Notes |
 |---|---|---|---|
 | `base` | `base` | Created (`0001_initial_base_schema`) | Foundation verification & `base.alembic_version` only; zero business tables |
-| `auth` | `auth` (future branch) | Reserved | Authentication, tokens, RBAC/ABAC |
-| `tenant` | `tenant` (future branch) | Reserved | Multi-hospital & multi-branch configuration |
+| `auth` | `auth` | Created (`0001_initial_auth_schema`) | Global authentication identity, sessions, tokens; runtime role `svc_auth` |
+| `tenant` | `tenant` | Created (`0001_initial_tenant_schema` -> `0003_tenant_dual_roles`) | Multi-hospital, branches, departments, facilities, memberships, context revocations; `FORCE ROW LEVEL SECURITY` + separate `svc_tenant_runtime` & `svc_tenant_internal` roles |
 | `patient` | `patient` (future branch) | Reserved | Patient demographics & registry |
 | `appointment` | `appointment` (future branch) | Reserved | Scheduling & visits |
 | `billing` | `billing` (future branch) | Reserved | Invoices, claims, payments |

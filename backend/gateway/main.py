@@ -17,6 +17,7 @@ def create_gateway_app(
     *,
     http_client: httpx.AsyncClient | None = None,
     jwks_store: JWKSKeyStore | None = None,
+    tenant_jwks_store: JWKSKeyStore | None = None,
     redis_manager: RedisManager | None = None,
 ) -> FastAPI:
     """Build the API Gateway FastAPI application with managed HTTP client, Redis, and JWKS."""
@@ -25,6 +26,7 @@ def create_gateway_app(
     assert cfg.GATEWAY_SERVICE_PRIVATE_KEY_PEM is not None
     gateway_private_key = load_ed25519_private_key(cfg.GATEWAY_SERVICE_PRIVATE_KEY_PEM)
     key_store = jwks_store or JWKSKeyStore(jwks_url=cfg.AUTH_JWKS_URL)
+    tenant_key_store = tenant_jwks_store or JWKSKeyStore(jwks_url=cfg.TENANT_JWKS_URL)
 
     async def _startup_http_client(app: FastAPI) -> None:
         if getattr(app.state, "http_client", None) is None:
@@ -50,6 +52,7 @@ def create_gateway_app(
     )
     app.state.gateway_private_key = gateway_private_key
     app.state.jwks_store = key_store
+    app.state.tenant_jwks_store = tenant_key_store
     if http_client is not None:
         app.state.http_client = http_client
         app.state.owns_http_client = False
