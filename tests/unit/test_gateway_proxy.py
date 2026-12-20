@@ -441,3 +441,118 @@ def test_gateway_tenant_route_classification_separate_jwks_and_fail_closed() -> 
     app_no_tstore.state.tenant_jwks_store = None
     with TestClient(app_no_tstore) as client:
         assert client.get("/api/v1/tenant/current", headers={"Authorization": f"Bearer {token}", "X-Tenant-Context": tctx}).status_code == 502
+
+
+def test_gateway_authorization_route_classification_and_platform_guard() -> None:
+    gw_priv_pem, _ = generate_ed25519_keypair()
+    gw_priv = load_ed25519_private_key(gw_priv_pem)
+    tenant_priv_pem, _ = generate_ed25519_keypair()
+    tenant_priv = load_ed25519_private_key(tenant_priv_pem)
+
+    uid = uuid4()
+    sid = uuid4()
+    tid = uuid4()
+
+    auth_priv_pem, _ = generate_ed25519_keypair()
+    auth_priv = load_ed25519_private_key(auth_priv_pem)
+    now = datetime.now(UTC)
+    mfa_token = encode_eddsa_jwt(
+        {
+            "iss": "uhms-auth",
+            "aud": "uhms-api",
+            "sub": str(uid),
+            "sid": str(sid),
+            "jti": str(uuid4()),
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(minutes=10)).timestamp()),
+            "token_type": "access",
+            "ver": 1,
+            "amr": ["pwd", "mfa"],
+        },
+        private_key=auth_priv,
+        kid="auth-ed25519-v1",
+    )
+    auth_store = JWKSKeyStore()
+    auth_store.register_key("auth-ed25519-v1", auth_priv.public_key())
+
+    tctx, _ = mint_tenant_context_token(
+        user_id=uid,
+        session_id=sid,
+        tenant_id=tid,
+        branch_id=None,
+        membership_version=1,
+        private_key=tenant_priv,
+        kid="tenant-ed25519-v1",
+    )
+    tenant_store = JWKSKeyStore()
+    tenant_store.register_key("tenant-ed25519-v1", tenant_priv.public_key())
+
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append({"path": request.url.path, "headers": dict(request.headers)})
+        return httpx.Response(200, json={"success": True, "data": {"ok": True}})
+
+    settings = _gateway_settings().model_copy(
+        update={
+            "AUTHORIZATION_SERVICE_URL": "http://authorization-service:8000",
+            "TENANT_SERVICE_URL": "http://tenant-service:8000",
+            "GATEWAY_SERVICE_PRIVATE_KEY_PEM": gw_priv_pem,
+            "GATEWAY_SERVICE_KEY_ID": "svc-gateway-v1",
+            "REDIS_ENABLED": True,
+        }
+    )
+    fake_redis = _FakeRedisManager(enabled=True, available=True)
+    app = create_gateway_app(
+        settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        jwks_store=auth_store,
+        tenant_jwks_store=tenant_store,
+        redis_manager=fake_redis,  # type: ignore[arg-type]
+    )
+    with TestClient(app) as client:
+        # 1. Global /my-permissions succeeds without X-Tenant-Context & forwards amr
+        r1 = client.get("/api/v1/authorization/my-permissions", headers={"Authorization": f"Bearer {mfa_token}"})
+        assert r1.status_code == 200
+        a1 = verify_actor_assertion(
+            captured[-1]["headers"]["x-actor-assertion"].split(" ", 1)[1],
+            target_service="authorization",
+            public_keys={"svc-gateway-v1": gw_priv.public_key()},
+        )
+        assert a1.amr == ("pwd", "mfa")
+        assert a1.tenant_id is None
+
+        # 2. Tenant PAP route rejects missing X-Tenant-Context
+        r2 = client.get("/api/v1/authorization/roles", headers={"Authorization": f"Bearer {mfa_token}"})
+        assert r2.status_code == 403
+        assert r2.json()["error"]["code"] == "TENANT_CONTEXT_REQUIRED"
+
+        # 3. Tenant PAP route succeeds with valid X-Tenant-Context
+        r3 = client.get(
+            "/api/v1/authorization/roles",
+            headers={"Authorization": f"Bearer {mfa_token}", "X-Tenant-Context": tctx},
+        )
+        assert r3.status_code == 200
+
+        # 4. Platform route strictly rejects X-Tenant-Context
+        r4 = client.get(
+            "/api/v1/authorization/platform/assignments",
+            headers={"Authorization": f"Bearer {mfa_token}", "X-Tenant-Context": tctx},
+        )
+        assert r4.status_code == 403
+        assert r4.json()["error"]["code"] == "TENANT_CONTEXT_NOT_ALLOWED"
+
+        # 5. Platform route succeeds cleanly without X-Tenant-Context
+        r5 = client.get(
+            "/api/v1/authorization/platform/assignments",
+            headers={"Authorization": f"Bearer {mfa_token}"},
+        )
+        assert r5.status_code == 200
+
+        # 6. Internal authorization route is blocked at Gateway
+        r6 = client.post(
+            "/api/v1/internal/v1/authorization/evaluate",
+            headers={"Authorization": f"Bearer {mfa_token}"},
+        )
+        assert r6.status_code == 404
+

@@ -8,6 +8,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -105,6 +106,10 @@ class Hospital(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         default=TenantStatus.ACTIVE,
     )
     lifecycle_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    authz_enforcement_mode: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="bootstrap_only"
+    )
+    authz_rollout_version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
     country_code: Mapped[str] = mapped_column(String(2), nullable=False, default="IN")
     currency_code: Mapped[str] = mapped_column(String(3), nullable=False, default="INR")

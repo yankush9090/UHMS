@@ -88,7 +88,7 @@ class DatabaseManager:
                     "pool_timeout": self._settings.DB_POOL_TIMEOUT,
                     "pool_recycle": self._settings.DB_POOL_RECYCLE,
                     "connect_args": {
-                        "server_settings": {"search_path": f"{self._schema},public"}
+                        "server_settings": {"search_path": f'"{self._schema}",public'}
                     },
                 }
             )

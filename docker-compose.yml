@@ -238,12 +238,100 @@ services:
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_PORT: 5672
       AUTH_SERVICE_URL: http://auth-service:8000
+      AUTHORIZATION_SERVICE_URL: http://authorization-service:8000
+      SERVICE_KEY_ID: svc-tenant-v1
+      SERVICE_PRIVATE_KEY_PEM: ${TENANT_SERVICE_PRIVATE_KEY_PEM:-}
+      AUTHZ_ENFORCEMENT_MODE: ${AUTHZ_ENFORCEMENT_MODE:-bootstrap_only}
+      AUTHZ_QUERY_ROLLOUT_STATE: "true"
       PORT: 8000
     command: ["uvicorn", "services.tenant.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "${TENANT_SERVICE_PORT:-8002}:8000"
     depends_on:
       tenant-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - uhms-network
+
+  authorization-migrate:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: uhms-authorization-migrate
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      SERVICE_NAME: authorization
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_SCHEMA: authorization
+      REDIS_ENABLED: "false"
+      RABBITMQ_ENABLED: "false"
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      AUTHZ_RUNTIME_DB_USER: ${AUTHZ_RUNTIME_DB_USER:-svc_authz_runtime}
+      AUTHZ_RUNTIME_DB_PASSWORD: ${AUTHZ_RUNTIME_DB_PASSWORD:?AUTHZ_RUNTIME_DB_PASSWORD must be set in .env}
+      AUTHZ_INTERNAL_DB_USER: ${AUTHZ_INTERNAL_DB_USER:-svc_authz_internal}
+      AUTHZ_INTERNAL_DB_PASSWORD: ${AUTHZ_INTERNAL_DB_PASSWORD:?AUTHZ_INTERNAL_DB_PASSWORD must be set in .env}
+      AUTHZ_PLATFORM_DB_USER: ${AUTHZ_PLATFORM_DB_USER:-svc_authz_platform}
+      AUTHZ_PLATFORM_DB_PASSWORD: ${AUTHZ_PLATFORM_DB_PASSWORD:?AUTHZ_PLATFORM_DB_PASSWORD must be set in .env}
+    command: ["alembic", "-c", "/app/services/authorization/alembic.ini", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - uhms-network
+
+  authorization-service:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: uhms-authorization-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SERVICE_NAME: authorization
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${AUTHZ_RUNTIME_DB_USER:-svc_authz_runtime}
+      POSTGRES_PASSWORD: ${AUTHZ_RUNTIME_DB_PASSWORD:?AUTHZ_RUNTIME_DB_PASSWORD must be set in .env}
+      POSTGRES_SCHEMA: authorization
+      AUTHZ_RUNTIME_DB_USER: ${AUTHZ_RUNTIME_DB_USER:-svc_authz_runtime}
+      AUTHZ_RUNTIME_DB_PASSWORD: ${AUTHZ_RUNTIME_DB_PASSWORD:?AUTHZ_RUNTIME_DB_PASSWORD must be set in .env}
+      AUTHZ_INTERNAL_DB_USER: ${AUTHZ_INTERNAL_DB_USER:-svc_authz_internal}
+      AUTHZ_INTERNAL_DB_PASSWORD: ${AUTHZ_INTERNAL_DB_PASSWORD:?AUTHZ_INTERNAL_DB_PASSWORD must be set in .env}
+      AUTHZ_PLATFORM_DB_USER: ${AUTHZ_PLATFORM_DB_USER:-svc_authz_platform}
+      AUTHZ_PLATFORM_DB_PASSWORD: ${AUTHZ_PLATFORM_DB_PASSWORD:?AUTHZ_PLATFORM_DB_PASSWORD must be set in .env}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      TENANT_SERVICE_URL: http://tenant-service:8000
+      SERVICE_KEY_ID: svc-authorization-v1
+      SERVICE_PRIVATE_KEY_PEM: ${AUTHZ_SERVICE_PRIVATE_KEY_PEM:-}
+      PORT: 8000
+    command: ["uvicorn", "services.authorization.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "${AUTHORIZATION_SERVICE_PORT:-8003}:8000"
+    depends_on:
+      authorization-migrate:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
@@ -281,6 +369,7 @@ services:
       BASE_SERVICE_URL: http://base-service:8000
       AUTH_SERVICE_URL: http://auth-service:8000
       TENANT_SERVICE_URL: http://tenant-service:8000
+      AUTHORIZATION_SERVICE_URL: http://authorization-service:8000
       PORT: 8000
     command: ["uvicorn", "gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
@@ -291,6 +380,8 @@ services:
       auth-service:
         condition: service_healthy
       tenant-service:
+        condition: service_healthy
+      authorization-service:
         condition: service_healthy
       redis:
         condition: service_healthy

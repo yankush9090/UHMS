@@ -39,27 +39,40 @@ class TenantSettings(BaseServiceSettings):
     TENANT_JWT_PRIVATE_KEY_PEM: str | None = None
     TENANT_JWT_PUBLIC_KEYS_JSON: str | None = None
 
-    # Service-to-service identity verification
+    # Service-to-service identity verification & Authorization rollout
     SERVICE_TOKEN_ISSUER: str = Field(default="uhms-service", min_length=1)
     ACTOR_ASSERTION_ISSUER: str = Field(default="uhms-gateway", min_length=1)
+    SERVICE_KEY_ID: str = Field(default="svc-tenant-v1", min_length=1)
+    SERVICE_PRIVATE_KEY_PEM: str | None = None
     SERVICE_PUBLIC_KEYS_JSON: str | None = None
+    AUTHORIZATION_SERVICE_URL: str = Field(default="http://authorization-service:8000", min_length=1)
+    AUTHZ_ENFORCEMENT_MODE: str = Field(default="bootstrap_only", min_length=1)
+    AUTHZ_QUERY_ROLLOUT_STATE: bool = False
 
     # Internal Auth lookup (optional identity check on onboarding/membership invite)
     AUTH_SERVICE_URL: str = Field(default="http://auth-service:8000", min_length=1)
 
-    @field_validator("TENANT_JWT_PRIVATE_KEY_PEM", mode="before")
+    @field_validator("TENANT_JWT_PRIVATE_KEY_PEM", "SERVICE_PRIVATE_KEY_PEM", mode="before")
     @classmethod
     def _unescape_pem(cls, value: str | None) -> str | None:
         if isinstance(value, str):
             return value.replace("\\n", "\n").strip() or None
         return value
 
-    @field_validator("AUTH_SERVICE_URL")
+    @field_validator("AUTHZ_ENFORCEMENT_MODE")
     @classmethod
-    def _validate_auth_url(cls, value: str) -> str:
+    def _validate_authz_mode(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in ("bootstrap_only", "pdp_shadow_audit", "pdp_strict"):
+            raise ValueError("AUTHZ_ENFORCEMENT_MODE must be bootstrap_only, pdp_shadow_audit, or pdp_strict.")
+        return cleaned
+
+    @field_validator("AUTH_SERVICE_URL", "AUTHORIZATION_SERVICE_URL")
+    @classmethod
+    def _validate_service_urls(cls, value: str) -> str:
         cleaned = value.strip().rstrip("/")
         if not cleaned.startswith(("http://", "https://")):
-            raise ValueError("AUTH_SERVICE_URL must start with 'http://' or 'https://'.")
+            raise ValueError("Service URL must start with 'http://' or 'https://'.")
         return cleaned
 
     @model_validator(mode="after")
@@ -80,6 +93,9 @@ class TenantSettings(BaseServiceSettings):
         elif not self.TENANT_JWT_PRIVATE_KEY_PEM:
             priv_pem, _ = generate_ed25519_keypair()
             self.TENANT_JWT_PRIVATE_KEY_PEM = priv_pem
+        if self.APP_ENV != Environment.PRODUCTION and not self.SERVICE_PRIVATE_KEY_PEM:
+            svc_priv_pem, _ = generate_ed25519_keypair()
+            self.SERVICE_PRIVATE_KEY_PEM = svc_priv_pem
         return self
 
     def runtime_db_settings(self) -> BaseServiceSettings:

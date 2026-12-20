@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 DEFAULT_EXCHANGE = "uhms.events"
 DEFAULT_DLX_EXCHANGE = "uhms.events.dlx"
 MAX_RETRY_ATTEMPTS = 3
+MAX_DLQ_REPLAY_COUNT = 3
 RETRY_BACKOFF_SECONDS = (5, 30, 120)
 
 # Convention: <domain>.<entity>.<action>.v<major>
