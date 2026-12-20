@@ -54,7 +54,6 @@ def test_production_rejects_debug_and_weak_passwords() -> None:
             POSTGRES_USER="uhms",
             POSTGRES_PASSWORD="changeme",
             POSTGRES_DB="uhms",
-            DEBUG=False,
             RABBITMQ_ENABLED=False,
         )
 
@@ -66,7 +65,6 @@ def test_production_rejects_wildcard_cors_with_credentials() -> None:
             POSTGRES_USER="uhms",
             POSTGRES_PASSWORD="StrongPassword!123",
             POSTGRES_DB="uhms",
-            DEBUG=False,
             RABBITMQ_ENABLED=False,
             CORS_ORIGINS=["*"],
             CORS_ALLOW_CREDENTIALS=True,
@@ -105,7 +103,6 @@ def test_computed_connection_uris_encode_special_characters() -> None:
         REDIS_PASSWORD="r@dis#pass",
         RABBITMQ_USER="mq",
         RABBITMQ_PASSWORD="mq@pass",
-        RABBITMQ_HOST="localhost",
         RABBITMQ_VHOST="/uhms",
     )
     assert "p%40ss%3Aword%2F1" in settings.sqlalchemy_database_uri

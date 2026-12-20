@@ -6,7 +6,7 @@ import json
 import re
 from enum import StrEnum
 from functools import lru_cache
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any
 from urllib.parse import quote_plus
 
 from pydantic import Field, computed_field, field_validator, model_validator
@@ -108,28 +108,10 @@ class BaseServiceSettings(BaseSettings):
     RABBITMQ_EXCHANGE: str = Field(default="uhms.events", min_length=1)
     RABBITMQ_DLX_EXCHANGE: str = Field(default="uhms.events.dlx", min_length=1)
     RABBITMQ_CONNECT_TIMEOUT: float = Field(default=5.0, gt=0)
-    RABBITMQ_MAX_DLQ_REPLAYS: int = Field(default=3, ge=1, le=20)
 
     # Logging
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "json"
-
-    _FIXED_ENV: ClassVar[Environment | None] = None
-    _FIXED_SERVICE_NAME: ClassVar[str | None] = None
-    _FIXED_POSTGRES_SCHEMA: ClassVar[str | None] = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def _apply_fixed_environment(cls, data: Any) -> Any:
-        """Keep explicit environment/service subclasses bound to their identity."""
-        if isinstance(data, dict):
-            if cls._FIXED_ENV is not None:
-                data["APP_ENV"] = cls._FIXED_ENV
-            if cls._FIXED_SERVICE_NAME is not None:
-                data["SERVICE_NAME"] = cls._FIXED_SERVICE_NAME
-            if cls._FIXED_POSTGRES_SCHEMA is not None:
-                data["POSTGRES_SCHEMA"] = cls._FIXED_POSTGRES_SCHEMA
-        return data
 
     @field_validator("CORS_ORIGINS", "CORS_ALLOW_METHODS", "CORS_ALLOW_HEADERS", mode="before")
     @classmethod
@@ -222,7 +204,6 @@ class BaseServiceSettings(BaseSettings):
 class DevelopmentSettings(BaseServiceSettings):
     """Development environment defaults."""
 
-    _FIXED_ENV: ClassVar[Environment] = Environment.DEVELOPMENT
     APP_ENV: Environment = Environment.DEVELOPMENT
     DEBUG: bool = True
     LOG_LEVEL: str = "DEBUG"
@@ -231,7 +212,6 @@ class DevelopmentSettings(BaseServiceSettings):
 class TestingSettings(BaseServiceSettings):
     """Testing environment defaults."""
 
-    _FIXED_ENV: ClassVar[Environment] = Environment.TESTING
     APP_ENV: Environment = Environment.TESTING
     DEBUG: bool = True
     LOG_LEVEL: str = "WARNING"
@@ -240,7 +220,6 @@ class TestingSettings(BaseServiceSettings):
 class ProductionSettings(BaseServiceSettings):
     """Production environment defaults."""
 
-    _FIXED_ENV: ClassVar[Environment] = Environment.PRODUCTION
     APP_ENV: Environment = Environment.PRODUCTION
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
