@@ -16,6 +16,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
+from shared.context import get_actor_context
+
 CORRELATION_ID_HEADER = "X-Correlation-ID"
 REDACTED_VALUE = "***REDACTED***"
 
@@ -25,16 +27,24 @@ service_name_ctx: ContextVar[str] = ContextVar("service_name", default="uhms")
 _SENSITIVE_KEYS = frozenset(
     {
         "password",
+        "password_hash",
         "passwd",
         "secret",
         "token",
         "access_token",
         "refresh_token",
+        "reset_token",
+        "reset_url",
         "id_token",
         "authorization",
+        "x-service-authorization",
+        "x-actor-assertion",
         "api_key",
         "apikey",
         "private_key",
+        "signing_key",
+        "encryption_key",
+        "ciphertext",
         "ssn",
         "national_id",
         "dob",
@@ -118,6 +128,7 @@ def redact_sensitive_data(value: Any) -> Any:
 
 def _build_log_payload(record: logging.LogRecord) -> dict[str, Any]:
     """Extract normalized, redacted log fields from a LogRecord."""
+    actor = get_actor_context()
     payload: dict[str, Any] = {
         "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
         "level": record.levelname,
@@ -126,11 +137,18 @@ def _build_log_payload(record: logging.LogRecord) -> dict[str, Any]:
         "logger": record.name,
         "message": scrub_text(record.getMessage()),
     }
-    extra = {
-        key: redact_sensitive_data(val)
+    if actor is not None:
+        payload["actor_type"] = actor.actor_type
+        if actor.user_id is not None:
+            payload["user_id"] = str(actor.user_id)
+        if actor.tenant_id is not None:
+            payload["tenant_id"] = str(actor.tenant_id)
+    raw_extra = {
+        key: val
         for key, val in record.__dict__.items()
         if key not in _STANDARD_RECORD_ATTRS and key not in {"service", "correlation_id"}
     }
+    extra = redact_sensitive_data(raw_extra)
     if extra:
         payload["extra"] = extra
     if record.exc_info:

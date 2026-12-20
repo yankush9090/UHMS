@@ -1,5 +1,13 @@
-"""Shared cross-service schemas and event contracts."""
+"""Shared cross-service schemas, context contracts, and event contracts."""
 
+from shared.context import (
+    ActorContext,
+    ActorType,
+    actor_context_ctx,
+    get_actor_context,
+    reset_actor_context,
+    set_actor_context,
+)
 from shared.events import (
     DEFAULT_DLX_EXCHANGE,
     DEFAULT_EXCHANGE,
@@ -22,6 +30,8 @@ from shared.schemas import (
 )
 
 __all__ = [
+    "ActorContext",
+    "ActorType",
     "ApiResponse",
     "DEFAULT_DLX_EXCHANGE",
     "DEFAULT_EXCHANGE",
@@ -35,7 +45,11 @@ __all__ = [
     "RETRY_BACKOFF_SECONDS",
     "ResponseMeta",
     "ServiceInfo",
+    "actor_context_ctx",
     "error_response",
+    "get_actor_context",
+    "reset_actor_context",
+    "set_actor_context",
     "success_response",
     "validate_event_name",
 ]
