@@ -36,6 +36,9 @@ from services.tenant.schemas import (
     InternalLifecycleRequest,
     InternalOnboardHospitalRequest,
     InternalOnboardHospitalResponse,
+    InternalRolloutSyncRequest,
+    InternalScopeVerifyRequest,
+    InternalScopeVerifyResponse,
     MembershipCreateRequest,
     MembershipPublic,
     MembershipUpdateRequest,
@@ -764,6 +767,58 @@ async def internal_verify_context(
     return success_response(
         data,
         message="Tenant context verified.",
+        correlation_id=get_correlation_id(),
+        service=settings.SERVICE_NAME,
+        version=settings.SERVICE_VERSION,
+    )
+
+
+@internal_router.post(
+    "/scope/verify",
+    response_model=ApiResponse[InternalScopeVerifyResponse],
+    summary="Internal verification of tenant/branch/department/membership assignment scope",
+)
+async def internal_verify_scope(
+    body: InternalScopeVerifyRequest,
+    request: Request,
+    _: ActorContext = Depends(require_service_identity),
+    db_session: AsyncSession = Depends(get_internal_db_session),
+) -> ApiResponse[InternalScopeVerifyResponse]:
+    settings: TenantSettings = request.app.state.settings
+    data = await _get_tenant_service(request).verify_scope_internal(db_session, payload=body)
+    return success_response(
+        data,
+        message="Tenant scope verified.",
+        correlation_id=get_correlation_id(),
+        service=settings.SERVICE_NAME,
+        version=settings.SERVICE_VERSION,
+    )
+
+
+@internal_router.put(
+    "/hospitals/{tenant_id}/rollout",
+    response_model=ApiResponse[dict[str, str]],
+    summary="Persist authoritative authorization enforcement mode on hospital tenant",
+)
+async def internal_sync_rollout_mode(
+    tenant_id: UUID,
+    body: InternalRolloutSyncRequest,
+    request: Request,
+    caller: ActorContext = Depends(require_service_identity),
+    db_session: AsyncSession = Depends(get_internal_db_session),
+) -> ApiResponse[dict[str, str]]:
+    if caller.service_name not in ("authorization", "platform"):
+        raise ForbiddenException("Unauthorized caller for tenant rollout sync.", error_code="CALLER_SERVICE_UNTRUSTED")
+    settings: TenantSettings = request.app.state.settings
+    data = await _get_tenant_service(request).sync_rollout_mode_internal(
+        db_session,
+        tenant_id=tenant_id,
+        enforcement_mode=body.enforcement_mode,
+        rollout_version=body.rollout_version,
+    )
+    return success_response(
+        data,
+        message="Hospital rollout mode updated.",
         correlation_id=get_correlation_id(),
         service=settings.SERVICE_NAME,
         version=settings.SERVICE_VERSION,

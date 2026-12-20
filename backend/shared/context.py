@@ -22,6 +22,7 @@ class ActorContext(BaseModel):
     service_name: str | None = None
     tenant_id: UUID | None = None
     branch_id: UUID | None = None
+    amr: tuple[str, ...] = ()
     correlation_id: str | None = None
 
 

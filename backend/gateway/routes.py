@@ -76,6 +76,12 @@ _AUTHENTICATED_GLOBAL_PATHS: frozenset[str] = frozenset(
     }
 )
 
+_OPTIONAL_TENANT_CONTEXT_PATHS: frozenset[str] = frozenset(
+    {
+        "authorization/my-permissions",
+    }
+)
+
 
 class GatewayInfo(BaseModel):
     """Gateway metadata and registered upstream service routes."""
@@ -96,11 +102,22 @@ def _is_public_route(method: str, cleaned_path: str) -> bool:
     return (method.upper(), cleaned_path) in _PUBLIC_ALLOWLIST
 
 
+def _is_platform_authorization_route(cleaned_path: str) -> bool:
+    return cleaned_path == "authorization/platform" or cleaned_path.startswith("authorization/platform/")
+
+
 def _requires_tenant_context(cleaned_path: str) -> bool:
-    """Fail-closed classification: all non-public/non-global `tenant/*` routes require X-Tenant-Context."""
-    if cleaned_path in _AUTHENTICATED_GLOBAL_PATHS:
+    """Fail-closed classification: tenant/* and non-global authorization/* require X-Tenant-Context."""
+    if cleaned_path in _AUTHENTICATED_GLOBAL_PATHS or cleaned_path in _OPTIONAL_TENANT_CONTEXT_PATHS:
         return False
-    return cleaned_path == "tenant" or cleaned_path.startswith("tenant/")
+    if _is_platform_authorization_route(cleaned_path):
+        return False
+    return (
+        cleaned_path == "tenant"
+        or cleaned_path.startswith("tenant/")
+        or cleaned_path == "authorization"
+        or cleaned_path.startswith("authorization/")
+    )
 
 
 def _normalize_relative_path(path: str) -> str:
@@ -123,6 +140,7 @@ def _resolve_upstream(path: str, settings: GatewaySettings) -> tuple[str, str, s
     route_table: tuple[tuple[str, str, str], ...] = (
         ("auth/", "auth", settings.AUTH_SERVICE_URL),
         ("tenant/", "tenant", settings.TENANT_SERVICE_URL),
+        ("authorization/", "authorization", settings.AUTHORIZATION_SERVICE_URL),
         ("info", "base", settings.BASE_SERVICE_URL),
         ("ping", "base", settings.BASE_SERVICE_URL),
     )
@@ -212,6 +230,7 @@ async def gateway_info(request: Request) -> ApiResponse[GatewayInfo]:
             "base": settings.BASE_SERVICE_URL,
             "auth": settings.AUTH_SERVICE_URL,
             "tenant": settings.TENANT_SERVICE_URL,
+            "authorization": settings.AUTHORIZATION_SERVICE_URL,
         },
     )
     return success_response(
@@ -278,10 +297,18 @@ async def proxy_api_request(path: str, request: Request) -> Response:
             audience=settings.AUTH_JWT_AUDIENCE,
             http_client=client,
         )
-        if _requires_tenant_context(cleaned_path):
+        raw_tctx = (request.headers.get(TENANT_CONTEXT_HEADER) or "").strip()
+        if _is_platform_authorization_route(cleaned_path) and raw_tctx:
+            raise ForbiddenException(
+                "X-Tenant-Context is prohibited on platform authorization endpoints.",
+                error_code="TENANT_CONTEXT_NOT_ALLOWED",
+            )
+        must_verify_tctx = _requires_tenant_context(cleaned_path) or (
+            cleaned_path in _OPTIONAL_TENANT_CONTEXT_PATHS and bool(raw_tctx)
+        )
+        if must_verify_tctx:
             if tenant_key_store is None:
                 raise ExternalServiceException("Tenant verification key store is unavailable.")
-            raw_tctx = (request.headers.get(TENANT_CONTEXT_HEADER) or "").strip()
             if not raw_tctx:
                 raise ForbiddenException(
                     "Signed X-Tenant-Context header is required for this endpoint.",

@@ -108,6 +108,7 @@ class BaseServiceSettings(BaseSettings):
     RABBITMQ_EXCHANGE: str = Field(default="uhms.events", min_length=1)
     RABBITMQ_DLX_EXCHANGE: str = Field(default="uhms.events.dlx", min_length=1)
     RABBITMQ_CONNECT_TIMEOUT: float = Field(default=5.0, gt=0)
+    RABBITMQ_MAX_DLQ_REPLAYS: int = Field(default=3, ge=1, le=20)
 
     # Logging
     LOG_LEVEL: str = "INFO"

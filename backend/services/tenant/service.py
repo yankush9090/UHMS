@@ -16,10 +16,12 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from common.authorization import AuthorizationClient, ResourceContext
 from common.exceptions import (
     ConflictException,
     ForbiddenException,
     NotFoundException,
+    ServiceUnavailableException,
     ValidationException,
 )
 from common.logging import get_logger
@@ -27,9 +29,11 @@ from common.outbox import build_outbox_record
 from common.redis import RedisManager
 from common.security import (
     JWKSKeyStore,
+    SERVICE_TOKEN_HEADER,
     ed25519_public_key_to_jwk,
     load_ed25519_private_key,
     load_ed25519_public_key,
+    mint_service_token,
     mint_tenant_context_token,
     populate_context_gates,
     read_context_gates,
@@ -81,6 +85,8 @@ from services.tenant.schemas import (
     InternalLifecycleRequest,
     InternalOnboardHospitalRequest,
     InternalOnboardHospitalResponse,
+    InternalScopeVerifyRequest,
+    InternalScopeVerifyResponse,
     MembershipCreateRequest,
     MembershipPublic,
     MembershipUpdateRequest,
@@ -109,8 +115,14 @@ _ALLOWED_LIFECYCLE_TRANSITIONS: dict[TenantStatus, set[TenantStatus]] = {
 class TenantService:
     """Encapsulates tenant onboarding, isolation, facility hierarchy, memberships, and context tokens."""
 
-    def __init__(self, settings: TenantSettings) -> None:
+    def __init__(
+        self,
+        settings: TenantSettings,
+        *,
+        authorization_client: AuthorizationClient | None = None,
+    ) -> None:
         self._settings = settings
+        self._authorization_client = authorization_client
         assert settings.TENANT_JWT_PRIVATE_KEY_PEM is not None
         self._private_key: Ed25519PrivateKey = load_ed25519_private_key(
             settings.TENANT_JWT_PRIVATE_KEY_PEM
@@ -813,7 +825,9 @@ class TenantService:
     # ------------------------------------------------------------------
 
     async def get_current_hospital(self, db_session: AsyncSession, actor: ActorContext) -> HospitalPublic:
-        await self._require_active_membership(db_session, actor)
+        await self._require_active_membership(
+            db_session, actor, required_permission="tenant:hospital:read", resource_type="hospital"
+        )
         assert actor.tenant_id is not None
         hospital = await db_session.scalar(
             select(Hospital).where(Hospital.id == actor.tenant_id, Hospital.deleted_at.is_(None))
@@ -830,7 +844,14 @@ class TenantService:
         *,
         correlation_id: str | None = None,
     ) -> HospitalPublic:
-        await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:hospital:update",
+            resource_type="hospital",
+            resource_id=actor.tenant_id,
+        )
         assert actor.tenant_id is not None
         hospital = await db_session.scalar(
             select(Hospital)
@@ -870,7 +891,9 @@ class TenantService:
     async def list_numbering_configs(
         self, db_session: AsyncSession, actor: ActorContext
     ) -> list[NumberingConfigPublic]:
-        await self._require_active_membership(db_session, actor)
+        await self._require_active_membership(
+            db_session, actor, required_permission="tenant:numbering:read", resource_type="numbering"
+        )
         assert actor.tenant_id is not None
         rows = list(
             (
@@ -889,7 +912,13 @@ class TenantService:
         actor: ActorContext,
         payload: NumberingConfigInput,
     ) -> NumberingConfigPublic:
-        await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:numbering:manage",
+            resource_type="numbering",
+        )
         assert actor.tenant_id is not None
         existing = await db_session.scalar(
             select(NumberingConfig)
@@ -922,7 +951,9 @@ class TenantService:
         return self._to_numbering_public(existing)
 
     async def list_branches(self, db_session: AsyncSession, actor: ActorContext) -> list[BranchPublic]:
-        membership = await self._require_active_membership(db_session, actor)
+        membership = await self._require_active_membership(
+            db_session, actor, required_permission="tenant:branch:read", resource_type="branch"
+        )
         assert actor.tenant_id is not None
         stmt = (
             select(Branch)
@@ -949,7 +980,13 @@ class TenantService:
         *,
         correlation_id: str | None = None,
     ) -> BranchPublic:
-        await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:branch:create",
+            resource_type="branch",
+        )
         assert actor.tenant_id is not None
         hospital = await db_session.scalar(
             select(Hospital).where(Hospital.id == actor.tenant_id).with_for_update()
@@ -1021,7 +1058,15 @@ class TenantService:
         *,
         correlation_id: str | None = None,
     ) -> BranchPublic:
-        await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:branch:update",
+            resource_type="branch",
+            resource_id=branch_id,
+            branch_id=branch_id,
+        )
         if actor.branch_id is not None and actor.branch_id != branch_id:
             raise ForbiddenException(
                 "Caller context is scoped to a different branch.",
@@ -1085,7 +1130,9 @@ class TenantService:
 
     # Departments & Physical Facility Hierarchy
     async def list_departments(self, db_session: AsyncSession, actor: ActorContext) -> list[DepartmentPublic]:
-        await self._require_active_membership(db_session, actor)
+        await self._require_active_membership(
+            db_session, actor, required_permission="tenant:department:read", resource_type="department"
+        )
         assert actor.tenant_id is not None
         stmt = (
             select(Department)
@@ -1105,7 +1152,14 @@ class TenantService:
         *,
         correlation_id: str | None = None,
     ) -> DepartmentPublic:
-        await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:department:create",
+            resource_type="department",
+            branch_id=payload.branch_id,
+        )
         assert actor.tenant_id is not None
         if payload.branch_id is not None:
             await self._require_active_branch(db_session, actor, payload.branch_id)
@@ -1152,7 +1206,14 @@ class TenantService:
         *,
         correlation_id: str | None = None,
     ) -> DepartmentPublic:
-        await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:department:update",
+            resource_type="department",
+            resource_id=department_id,
+        )
         assert actor.tenant_id is not None
         dept = await db_session.scalar(
             select(Department)
@@ -1195,7 +1256,14 @@ class TenantService:
     async def create_building(
         self, db_session: AsyncSession, actor: ActorContext, payload: BuildingCreateRequest
     ) -> BuildingPublic:
-        await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:facility:manage",
+            resource_type="building",
+            branch_id=payload.branch_id,
+        )
         await self._require_active_branch(db_session, actor, payload.branch_id)
         assert actor.tenant_id is not None
         row = Building(
@@ -1214,7 +1282,9 @@ class TenantService:
         )
 
     async def list_buildings(self, db_session: AsyncSession, actor: ActorContext) -> list[BuildingPublic]:
-        await self._require_active_membership(db_session, actor)
+        await self._require_active_membership(
+            db_session, actor, required_permission="tenant:facility:read", resource_type="building"
+        )
         assert actor.tenant_id is not None
         stmt = select(Building).where(Building.tenant_id == actor.tenant_id).order_by(Building.name.asc())
         if actor.branch_id is not None:
@@ -1228,7 +1298,14 @@ class TenantService:
     async def create_floor(
         self, db_session: AsyncSession, actor: ActorContext, payload: FloorCreateRequest
     ) -> FloorPublic:
-        await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:facility:manage",
+            resource_type="floor",
+            branch_id=payload.branch_id,
+        )
         await self._require_active_branch(db_session, actor, payload.branch_id)
         assert actor.tenant_id is not None
         building = await db_session.scalar(
@@ -1261,7 +1338,14 @@ class TenantService:
     async def create_ward(
         self, db_session: AsyncSession, actor: ActorContext, payload: WardCreateRequest
     ) -> WardPublic:
-        await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:facility:manage",
+            resource_type="ward",
+            branch_id=payload.branch_id,
+        )
         await self._require_active_branch(db_session, actor, payload.branch_id)
         assert actor.tenant_id is not None
         floor = await db_session.scalar(
@@ -1307,7 +1391,14 @@ class TenantService:
     async def create_room(
         self, db_session: AsyncSession, actor: ActorContext, payload: RoomCreateRequest
     ) -> RoomPublic:
-        await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:facility:manage",
+            resource_type="room",
+            branch_id=payload.branch_id,
+        )
         await self._require_active_branch(db_session, actor, payload.branch_id)
         assert actor.tenant_id is not None
         ward = await db_session.scalar(
@@ -1344,7 +1435,9 @@ class TenantService:
     # ------------------------------------------------------------------
 
     async def list_memberships(self, db_session: AsyncSession, actor: ActorContext) -> list[MembershipPublic]:
-        await self._require_active_membership(db_session, actor)
+        await self._require_active_membership(
+            db_session, actor, required_permission="tenant:membership:read", resource_type="membership"
+        )
         assert actor.tenant_id is not None
         members = list(
             (
@@ -1383,7 +1476,13 @@ class TenantService:
         *,
         correlation_id: str | None = None,
     ) -> MembershipPublic:
-        caller_membership = await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        caller_membership = await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:membership:grant",
+            resource_type="membership",
+        )
         assert actor.tenant_id is not None
 
         if payload.all_branches and not caller_membership.all_branches:
@@ -1481,7 +1580,13 @@ class TenantService:
         *,
         correlation_id: str | None = None,
     ) -> MembershipPublic:
-        caller_membership = await self._require_active_membership(db_session, actor, require_bootstrap_owner=True)
+        caller_membership = await self._require_active_membership(
+            db_session,
+            actor,
+            require_bootstrap_owner=True,
+            required_permission="tenant:membership:update",
+            resource_type="membership",
+        )
         assert actor.tenant_id is not None
 
         membership = await db_session.scalar(
@@ -1686,6 +1791,20 @@ class TenantService:
                         user_id=m.user_id,
                         ttl_seconds=self._settings.TENANT_CONTEXT_TTL_SECONDS,
                     )
+        elif envelope.event_name == "authorization.rollout.updated.v1":
+            raw_tid = envelope.payload.get("tenant_id")
+            new_mode = str(envelope.payload.get("enforcement_mode", "")).strip()
+            raw_rver = envelope.payload.get("rollout_version")
+            incoming_rver = int(raw_rver) if raw_rver is not None else 0
+            if raw_tid and new_mode in ("bootstrap_only", "pdp_shadow_audit", "pdp_strict") and incoming_rver >= 1:
+                tid = UUID(str(raw_tid))
+                hospital = await db_session.scalar(
+                    select(Hospital).where(Hospital.id == tid, Hospital.deleted_at.is_(None)).with_for_update()
+                )
+                if hospital is not None and incoming_rver > hospital.authz_rollout_version:
+                    hospital.authz_enforcement_mode = new_mode
+                    hospital.authz_rollout_version = incoming_rver
+                    await db_session.flush()
 
         db_session.add(
             TenantProcessedEvent(
@@ -1699,12 +1818,179 @@ class TenantService:
     # Internal Security & Helper Methods
     # ------------------------------------------------------------------
 
+    async def verify_scope_internal(
+        self, db_session: AsyncSession, *, payload: InternalScopeVerifyRequest
+    ) -> InternalScopeVerifyResponse:
+        """Verify tenant/branch/department active state and branch-department hierarchy."""
+        hospital = await db_session.scalar(
+            select(Hospital).where(Hospital.id == payload.tenant_id, Hospital.deleted_at.is_(None))
+        )
+        if hospital is None or hospital.status != TenantStatus.ACTIVE:
+            return InternalScopeVerifyResponse(valid=False, reason="Hospital tenant does not exist or is inactive.")
+
+        if payload.branch_id is not None:
+            branch = await db_session.scalar(
+                select(Branch).where(
+                    Branch.id == payload.branch_id,
+                    Branch.tenant_id == payload.tenant_id,
+                    Branch.deleted_at.is_(None),
+                )
+            )
+            if branch is None or branch.status != BranchStatus.ACTIVE:
+                return InternalScopeVerifyResponse(valid=False, reason="Target branch does not exist or is inactive.")
+
+        if payload.department_id is not None:
+            dept = await db_session.scalar(
+                select(Department).where(
+                    Department.id == payload.department_id,
+                    Department.tenant_id == payload.tenant_id,
+                    Department.deleted_at.is_(None),
+                )
+            )
+            if dept is None or not dept.is_active:
+                return InternalScopeVerifyResponse(valid=False, reason="Target department does not exist or is inactive.")
+            if payload.branch_id is not None and dept.branch_id != payload.branch_id:
+                return InternalScopeVerifyResponse(
+                    valid=False,
+                    reason="Target department does not belong to specified branch.",
+                )
+
+        if payload.user_id is not None:
+            membership = await db_session.scalar(
+                select(TenantMembership).where(
+                    TenantMembership.tenant_id == payload.tenant_id,
+                    TenantMembership.user_id == payload.user_id,
+                    TenantMembership.status == MembershipStatus.ACTIVE,
+                )
+            )
+            if membership is None:
+                return InternalScopeVerifyResponse(valid=False, reason="User does not hold active hospital membership.")
+            if payload.branch_id is not None and not membership.all_branches:
+                bm = await db_session.scalar(
+                    select(BranchMembership).where(
+                        BranchMembership.membership_id == membership.id,
+                        BranchMembership.branch_id == payload.branch_id,
+                    )
+                )
+                if bm is None:
+                    return InternalScopeVerifyResponse(
+                        valid=False,
+                        reason="User lacks active membership for the target branch.",
+                    )
+        return InternalScopeVerifyResponse(valid=True, reason=None)
+
+    async def sync_rollout_mode_internal(
+        self,
+        db_session: AsyncSession,
+        *,
+        tenant_id: UUID,
+        enforcement_mode: str,
+        rollout_version: int = 1,
+    ) -> dict[str, str]:
+        """Durably persist monotonic authorization rollout enforcement mode on `tenant.hospitals`."""
+        hospital = await db_session.scalar(
+            select(Hospital).where(Hospital.id == tenant_id, Hospital.deleted_at.is_(None)).with_for_update()
+        )
+        if hospital is None:
+            raise NotFoundException("Hospital not found.", error_code="TENANT_NOT_FOUND")
+        if rollout_version == hospital.authz_rollout_version and enforcement_mode == hospital.authz_enforcement_mode:
+            return {
+                "tenant_id": str(tenant_id),
+                "enforcement_mode": hospital.authz_enforcement_mode,
+                "rollout_version": str(hospital.authz_rollout_version),
+            }
+        if rollout_version <= hospital.authz_rollout_version:
+            raise ConflictException(
+                "Stale rollout version rejected.",
+                error_code="STALE_ROLLOUT_VERSION",
+            )
+        hospital.authz_enforcement_mode = enforcement_mode
+        hospital.authz_rollout_version = rollout_version
+        await db_session.flush()
+        return {
+            "tenant_id": str(tenant_id),
+            "enforcement_mode": enforcement_mode,
+            "rollout_version": str(rollout_version),
+        }
+
+    async def _resolve_enforcement_mode(self, hospital: Hospital) -> str:
+        """Resolve per-tenant enforcement mode without ever weakening `pdp_strict` or unverified states on outage."""
+        import httpx
+
+        if hospital.authz_enforcement_mode not in ("bootstrap_only", "pdp_shadow_audit", "pdp_strict"):
+            raise ServiceUnavailableException(
+                "Unknown hospital rollout enforcement mode; failing closed.",
+                error_code="AUTHZ_DEPENDENCY_UNAVAILABLE",
+            )
+
+        if self._settings.AUTHZ_ENFORCEMENT_MODE == "pdp_strict" or hospital.authz_enforcement_mode == "pdp_strict":
+            return "pdp_strict"
+
+        if not self._settings.AUTHZ_QUERY_ROLLOUT_STATE:
+            if self._settings.AUTHZ_ENFORCEMENT_MODE == "pdp_shadow_audit":
+                return "pdp_shadow_audit"
+            return hospital.authz_enforcement_mode
+
+        if self._authorization_client is None or not self._settings.SERVICE_PRIVATE_KEY_PEM:
+            raise ServiceUnavailableException(
+                "Authorization rollout state cannot be verified; failing closed.",
+                error_code="AUTHZ_DEPENDENCY_UNAVAILABLE",
+            )
+
+        svc_tok = mint_service_token(
+            caller_service=self._settings.SERVICE_NAME,
+            target_service="authorization",
+            private_key=load_ed25519_private_key(self._settings.SERVICE_PRIVATE_KEY_PEM),
+            kid=self._settings.SERVICE_KEY_ID,
+            issuer=self._settings.SERVICE_TOKEN_ISSUER,
+            ttl_seconds=30,
+        )
+        url = f"{self._settings.AUTHORIZATION_SERVICE_URL.rstrip('/')}/internal/v1/authorization/tenants/{hospital.id}/rollout"
+        try:
+            injected_client = getattr(self._authorization_client, "_http_client", None)
+            if injected_client is not None:
+                resp = await injected_client.get(url, headers={SERVICE_TOKEN_HEADER: f"Bearer {svc_tok}"})
+            else:
+                async with httpx.AsyncClient(timeout=1.5) as client:
+                    resp = await client.get(url, headers={SERVICE_TOKEN_HEADER: f"Bearer {svc_tok}"})
+            if resp.status_code == 200:
+                data = resp.json().get("data") or {}
+                mode = data.get("enforcement_mode")
+                authz_rver = int(data.get("rollout_version") or 0)
+                if mode not in ("bootstrap_only", "pdp_shadow_audit", "pdp_strict") or authz_rver < 1:
+                    raise ServiceUnavailableException(
+                        "Invalid authorization rollout state returned; failing closed.",
+                        error_code="AUTHZ_DEPENDENCY_UNAVAILABLE",
+                    )
+                if authz_rver < hospital.authz_rollout_version:
+                    raise ServiceUnavailableException(
+                        "Conflicting stale authorization rollout version; failing closed.",
+                        error_code="AUTHZ_DEPENDENCY_UNAVAILABLE",
+                    )
+                if authz_rver > hospital.authz_rollout_version:
+                    hospital.authz_enforcement_mode = mode
+                    hospital.authz_rollout_version = authz_rver
+                return mode
+            raise ServiceUnavailableException(
+                "Authorization rollout endpoint failed; failing closed.",
+                error_code="AUTHZ_DEPENDENCY_UNAVAILABLE",
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ServiceUnavailableException(
+                "Authorization service unavailable to verify rollout enforcement mode; failing closed.",
+                error_code="AUTHZ_DEPENDENCY_UNAVAILABLE",
+            ) from exc
+
     async def _require_active_membership(
         self,
         db_session: AsyncSession,
         actor: ActorContext,
         *,
         require_bootstrap_owner: bool = False,
+        required_permission: str | None = None,
+        resource_type: str | None = None,
+        resource_id: UUID | None = None,
+        branch_id: UUID | None = None,
     ) -> TenantMembership:
         if actor.tenant_id is None or actor.user_id is None:
             raise ForbiddenException("Verified tenant context is required.", error_code="TENANT_CONTEXT_REQUIRED")
@@ -1723,6 +2009,43 @@ class TenantService:
         )
         if membership is None:
             raise ForbiddenException("Active hospital membership is required.", error_code="MEMBERSHIP_REQUIRED")
+
+        mode = await self._resolve_enforcement_mode(hospital)
+        if mode == "pdp_strict" and required_permission is not None:
+            if self._authorization_client is None:
+                raise ServiceUnavailableException("Authorization PEP client is unavailable.")
+            await self._authorization_client.evaluate(
+                actor=actor,
+                action=required_permission,
+                resource=ResourceContext(
+                    type=resource_type or "tenant",
+                    id=resource_id,
+                    tenant_id=actor.tenant_id,
+                    branch_id=branch_id or actor.branch_id,
+                ),
+                sign_resource_assertion=True,
+            )
+            return membership
+
+        if mode == "pdp_shadow_audit" and required_permission is not None and self._authorization_client is not None:
+            try:
+                await self._authorization_client.evaluate(
+                    actor=actor,
+                    action=required_permission,
+                    resource=ResourceContext(
+                        type=resource_type or "tenant",
+                        id=resource_id,
+                        tenant_id=actor.tenant_id,
+                        branch_id=branch_id or actor.branch_id,
+                    ),
+                    sign_resource_assertion=True,
+                )
+            except (ForbiddenException, ServiceUnavailableException) as exc:
+                logger.warning(
+                    "Shadow-audit PDP parity divergence during controlled rollout",
+                    extra={"permission": required_permission, "error_type": type(exc).__name__},
+                )
+
         if require_bootstrap_owner and not membership.is_bootstrap_owner:
             raise ForbiddenException(
                 "Bootstrap owner privileges are required until Module 3 Authorization.",

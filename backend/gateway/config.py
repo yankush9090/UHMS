@@ -19,6 +19,7 @@ class GatewaySettings(BaseServiceSettings):
     BASE_SERVICE_URL: str = Field(default="http://base-service:8000", min_length=1)
     AUTH_SERVICE_URL: str = Field(default="http://auth-service:8000", min_length=1)
     TENANT_SERVICE_URL: str = Field(default="http://tenant-service:8000", min_length=1)
+    AUTHORIZATION_SERVICE_URL: str = Field(default="http://authorization-service:8000", min_length=1)
     AUTH_JWKS_URL: str | None = None
     AUTH_JWT_ISSUER: str = Field(default="uhms-auth", min_length=1)
     AUTH_JWT_AUDIENCE: str = Field(default="uhms-api", min_length=1)
@@ -37,7 +38,7 @@ class GatewaySettings(BaseServiceSettings):
     SERVICE_TOKEN_ISSUER: str = Field(default="uhms-service", min_length=1)
     ACTOR_ASSERTION_ISSUER: str = Field(default="uhms-gateway", min_length=1)
 
-    @field_validator("BASE_SERVICE_URL", "AUTH_SERVICE_URL", "TENANT_SERVICE_URL")
+    @field_validator("BASE_SERVICE_URL", "AUTH_SERVICE_URL", "TENANT_SERVICE_URL", "AUTHORIZATION_SERVICE_URL")
     @classmethod
     def _validate_service_url(cls, value: str) -> str:
         cleaned = value.strip().rstrip("/")

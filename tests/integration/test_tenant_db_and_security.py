@@ -833,7 +833,7 @@ async def test_redis_data_loss_and_internal_rls_security() -> None:
             httpx.AsyncClient(transport=httpx.ASGITransport(app=gw_app), base_url="http://gateway-test") as gw_client,
         ):
             svc_tok = mint_service_token(
-                caller_service="platform-bootstrap",
+                caller_service="gateway",
                 target_service="tenant",
                 private_key=gw_priv,
                 kid="gw-k1",

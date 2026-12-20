@@ -196,6 +196,26 @@ class InternalContextVerifyResponse(BaseModel):
     membership_version: int
 
 
+class InternalScopeVerifyRequest(BaseModel):
+    tenant_id: UUID
+    branch_id: UUID | None = None
+    department_id: UUID | None = None
+    user_id: UUID | None = None
+
+
+class InternalScopeVerifyResponse(BaseModel):
+    valid: bool
+    reason: str | None = None
+
+
+class InternalRolloutSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enforcement_mode: str = Field(pattern="^(bootstrap_only|pdp_shadow_audit|pdp_strict)$")
+    rollout_version: int = Field(default=1, ge=1)
+    notes: str | None = Field(default=None, max_length=255)
+
+
 class HospitalSettingsUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

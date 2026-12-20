@@ -9,12 +9,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import FastAPI
 
 from common.app import create_service_app
+from common.authorization import AuthorizationClient
 from common.database import DatabaseManager
 from common.logging import get_logger
 from common.outbox import relay_outbox_batch
 from common.rabbitmq import RabbitMQManager
 from common.redis import RedisManager
-from common.security import load_ed25519_public_key
+from common.security import load_ed25519_private_key, load_ed25519_public_key
 from services.tenant.config import TenantSettings, get_tenant_settings
 from services.tenant.models import TenantOutboxEvent
 from services.tenant.routes import internal_router, public_router
@@ -68,7 +69,7 @@ async def _auth_event_consumer_loop(
 
             queue, _ = await rabbitmq_manager.declare_service_queue(
                 "tenant.auth_events",
-                binding_keys=("auth.user.status_changed.v1",),
+                binding_keys=("auth.user.status_changed.v1", "authorization.rollout.updated.v1"),
                 prefetch_count=10,
             )
 
@@ -78,7 +79,11 @@ async def _auth_event_consumer_loop(
 
             async with queue.iterator() as queue_iter:
                 async for incoming in queue_iter:
-                    await rabbitmq_manager.handle_incoming_message(incoming, _on_event)
+                    await rabbitmq_manager.handle_incoming_message(
+                        incoming,
+                        _on_event,
+                        retry_queue_name="tenant.auth_events",
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -101,7 +106,17 @@ def create_tenant_app(
     internal_db_manager = DatabaseManager(cfg.internal_db_settings(), allow_internal_service=True)
     redis_manager = RedisManager(cfg)
     rabbitmq_manager = RabbitMQManager(cfg)
-    tenant_service = TenantService(cfg)
+    authz_client: AuthorizationClient | None = None
+    if cfg.SERVICE_PRIVATE_KEY_PEM and cfg.AUTHORIZATION_SERVICE_URL:
+        authz_client = AuthorizationClient(
+            authorization_service_url=cfg.AUTHORIZATION_SERVICE_URL,
+            caller_service=cfg.SERVICE_NAME,
+            service_private_key=load_ed25519_private_key(cfg.SERVICE_PRIVATE_KEY_PEM),
+            service_key_id=cfg.SERVICE_KEY_ID,
+            service_token_issuer=cfg.SERVICE_TOKEN_ISSUER,
+            actor_assertion_issuer=cfg.ACTOR_ASSERTION_ISSUER,
+        )
+    tenant_service = TenantService(cfg, authorization_client=authz_client)
 
     resolved_service_keys: dict[str, Ed25519PublicKey] = {}
     for kid, pem in cfg.parsed_service_public_keys().items():
@@ -143,6 +158,7 @@ def create_tenant_app(
     app.include_router(internal_router)
     app.state.internal_db_manager = internal_db_manager
     app.state.tenant_service = tenant_service
+    app.state.authorization_client = authz_client
     app.state.service_public_keys = resolved_service_keys
     return app
 

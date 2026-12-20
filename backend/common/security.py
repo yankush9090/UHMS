@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -38,6 +40,7 @@ logger = get_logger("uhms.security")
 ALLOWED_JWT_ALGORITHMS = ["EdDSA"]
 SERVICE_TOKEN_HEADER = "X-Service-Authorization"
 ACTOR_ASSERTION_HEADER = "X-Actor-Assertion"
+RESOURCE_ASSERTION_HEADER = "X-Resource-Assertion"
 TENANT_CONTEXT_HEADER = "X-Tenant-Context"
 RESERVED_INTERNAL_HEADERS = frozenset(
     {
@@ -48,8 +51,14 @@ RESERVED_INTERNAL_HEADERS = frozenset(
         "x-actor-type",
         "x-service-authorization",
         "x-actor-assertion",
+        "x-resource-assertion",
         "x-internal-actor",
         "x-tenant-context",
+        "x-amr",
+        "x-roles",
+        "x-permissions",
+        "x-break-glass",
+        "x-authz-scope",
     }
 )
 
@@ -60,6 +69,64 @@ if current == 1 then
 end
 return current
 """
+
+_SVC_KID_RE = re.compile(r"^svc-([a-z][a-z0-9_]*?)(?:-v[0-9]+)?$")
+_ALL_KEY_PURPOSES = frozenset({"service", "actor_assertion", "resource_assertion"})
+_GATEWAY_KEY_PURPOSES = frozenset({"service", "actor_assertion"})
+
+
+@dataclass(frozen=True)
+class ServiceKeyBinding:
+    """Cryptographic key-ID binding restricting signing key to one service & key purposes."""
+
+    service_name: str
+    purposes: frozenset[str] = _ALL_KEY_PURPOSES
+
+
+def resolve_service_key_binding(
+    kid: str,
+    key_bindings: dict[str, ServiceKeyBinding] | None = None,
+) -> ServiceKeyBinding:
+    """Resolve an authorized signing key's bound service identity or fail closed."""
+    if key_bindings is not None:
+        binding = key_bindings.get(kid)
+        if binding is None:
+            raise UnauthenticatedException("Signing key ID is not bound to an authorized service.")
+        return binding
+    if kid.startswith("gw-"):
+        return ServiceKeyBinding(service_name="gateway", purposes=_GATEWAY_KEY_PURPOSES)
+    match = _SVC_KID_RE.match(kid)
+    if match:
+        svc = match.group(1)
+        purposes = _GATEWAY_KEY_PURPOSES if svc == "gateway" else _ALL_KEY_PURPOSES
+        return ServiceKeyBinding(service_name=svc, purposes=purposes)
+    raise UnauthenticatedException("Unbound or unauthorized signing key identifier.")
+
+
+def parse_service_key_registry(
+    raw_json: str | None,
+) -> tuple[dict[str, Ed25519PublicKey], dict[str, ServiceKeyBinding]]:
+    """Parse SERVICE_PUBLIC_KEYS_JSON supporting string PEM or explicit {public_key, service, purposes}."""
+    if not raw_json:
+        return {}, {}
+    loaded = json.loads(raw_json)
+    pub_keys: dict[str, Ed25519PublicKey] = {}
+    bindings: dict[str, ServiceKeyBinding] = {}
+    for raw_kid, entry in loaded.items():
+        kid = str(raw_kid)
+        if isinstance(entry, str):
+            pub_keys[kid] = load_ed25519_public_key(entry.replace("\\n", "\n"))
+            bindings[kid] = resolve_service_key_binding(kid, None)
+        elif isinstance(entry, dict):
+            pem = str(entry["public_key"]).replace("\\n", "\n")
+            svc = str(entry["service"]).strip().lower()
+            raw_purp = entry.get("purposes")
+            purposes = frozenset(str(p) for p in raw_purp) if raw_purp else (
+                _GATEWAY_KEY_PURPOSES if svc == "gateway" else _ALL_KEY_PURPOSES
+            )
+            pub_keys[kid] = load_ed25519_public_key(pem)
+            bindings[kid] = ServiceKeyBinding(service_name=svc, purposes=purposes)
+    return pub_keys, bindings
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -284,12 +351,18 @@ async def validate_user_access_token(
     if await is_session_revoked(redis_manager, session_id=session_id):
         raise UnauthenticatedException("Session has been revoked.")
 
+    raw_amr = payload.get("amr")
+    amr_tuple: tuple[str, ...] = ()
+    if isinstance(raw_amr, list | tuple):
+        amr_tuple = tuple(str(item).strip() for item in raw_amr if isinstance(item, str) and item.strip())
+
     return ActorContext(
         user_id=user_id,
         session_id=session_id,
         actor_type="user",
         tenant_id=UUID(str(payload["tenant_id"])) if payload.get("tenant_id") else None,
         branch_id=UUID(str(payload["branch_id"])) if payload.get("branch_id") else None,
+        amr=amr_tuple,
         correlation_id=get_correlation_id(),
     )
 
@@ -323,8 +396,10 @@ def verify_service_token(
     target_service: str,
     public_keys: dict[str, Ed25519PublicKey],
     issuer: str = "uhms-service",
+    key_bindings: dict[str, ServiceKeyBinding] | None = None,
+    expected_caller_service: str | None = None,
 ) -> str:
-    """Verify an incoming service token and return the calling service name."""
+    """Verify an incoming service token with strict cryptographic `kid`-to-service binding."""
     try:
         header = jwt.get_unverified_header(token)
     except InvalidTokenError as exc:
@@ -333,6 +408,10 @@ def verify_service_token(
     kid = header.get("kid")
     if not isinstance(kid, str) or kid not in public_keys:
         raise UnauthenticatedException("Unrecognized service signing key.")
+
+    binding = resolve_service_key_binding(kid, key_bindings)
+    if "service" not in binding.purposes:
+        raise UnauthenticatedException("Signing key is not authorized for service identity tokens.")
 
     payload = decode_eddsa_jwt(
         token,
@@ -344,7 +423,15 @@ def verify_service_token(
     sub = str(payload.get("sub", ""))
     if not sub.startswith("svc:") or len(sub) <= 4:
         raise UnauthenticatedException("Invalid service token subject.")
-    return sub[4:]
+    caller = sub[4:]
+    if caller != binding.service_name:
+        raise UnauthenticatedException("Service signing key does not match claimed service identity.")
+    if expected_caller_service is not None and caller != expected_caller_service:
+        raise ForbiddenException(
+            f"Endpoint requires caller service '{expected_caller_service}'.",
+            error_code="CALLER_SERVICE_UNTRUSTED",
+        )
+    return caller
 
 
 def mint_actor_assertion(
@@ -355,6 +442,7 @@ def mint_actor_assertion(
     kid: str,
     issuer: str = "uhms-gateway",
     ttl_seconds: int = 60,
+    signer_service: str | None = None,
 ) -> str:
     """Mint a signed internal actor-context assertion with restricted audience."""
     now = datetime.now(UTC)
@@ -370,9 +458,10 @@ def mint_actor_assertion(
         "actor_type": actor.actor_type,
         "user_id": str(actor.user_id) if actor.user_id else None,
         "session_id": str(actor.session_id) if actor.session_id else None,
-        "service_name": actor.service_name,
+        "service_name": signer_service or actor.service_name,
         "tenant_id": str(actor.tenant_id) if actor.tenant_id else None,
         "branch_id": str(actor.branch_id) if actor.branch_id else None,
+        "amr": list(actor.amr),
         "correlation_id": actor.correlation_id,
     }
     return encode_eddsa_jwt(claims, private_key=private_key, kid=kid)
@@ -384,8 +473,10 @@ def verify_actor_assertion(
     target_service: str,
     public_keys: dict[str, Ed25519PublicKey],
     issuer: str = "uhms-gateway",
+    key_bindings: dict[str, ServiceKeyBinding] | None = None,
+    expected_signer_service: str | None = None,
 ) -> ActorContext:
-    """Verify an internal actor-context assertion and construct an immutable ActorContext."""
+    """Verify an internal actor-context assertion and enforce `kid`-to-service binding."""
     try:
         header = jwt.get_unverified_header(token)
     except InvalidTokenError as exc:
@@ -395,6 +486,12 @@ def verify_actor_assertion(
     if not isinstance(kid, str) or kid not in public_keys:
         raise UnauthenticatedException("Unrecognized actor assertion signing key.")
 
+    binding = resolve_service_key_binding(kid, key_bindings)
+    if "actor_assertion" not in binding.purposes:
+        raise UnauthenticatedException("Signing key is not authorized for actor assertions.")
+    if expected_signer_service is not None and binding.service_name != expected_signer_service:
+        raise UnauthenticatedException("Actor assertion signing key does not match calling service.")
+
     payload = decode_eddsa_jwt(
         token,
         public_key=public_keys[kid],
@@ -402,15 +499,169 @@ def verify_actor_assertion(
         audience=target_service,
         expected_token_type="actor_assertion",
     )
+    claimed_service = payload.get("service_name")
+    if claimed_service is not None and claimed_service != binding.service_name:
+        raise UnauthenticatedException("Actor assertion service_name claim mismatches signing key identity.")
+
+    raw_amr = payload.get("amr")
+    amr_tuple: tuple[str, ...] = ()
+    if isinstance(raw_amr, list | tuple):
+        amr_tuple = tuple(str(item).strip() for item in raw_amr if isinstance(item, str) and item.strip())
+
     return ActorContext(
         user_id=UUID(payload["user_id"]) if payload.get("user_id") else None,
         session_id=UUID(payload["session_id"]) if payload.get("session_id") else None,
         actor_type=payload.get("actor_type", "anonymous"),
-        service_name=payload.get("service_name"),
+        service_name=binding.service_name,
         tenant_id=UUID(payload["tenant_id"]) if payload.get("tenant_id") else None,
         branch_id=UUID(payload["branch_id"]) if payload.get("branch_id") else None,
+        amr=amr_tuple,
         correlation_id=payload.get("correlation_id"),
     )
+
+
+def mint_resource_assertion(
+    *,
+    owner_service: str,
+    resource_type: str,
+    tenant_id: UUID | str | None,
+    private_key: Ed25519PrivateKey,
+    kid: str,
+    resource_id: UUID | str | None = None,
+    branch_id: UUID | str | None = None,
+    department_id: UUID | str | None = None,
+    owner_user_id: UUID | str | None = None,
+    assigned_user_ids: tuple[str, ...] | list[str] = (),
+    created_by: UUID | str | None = None,
+    classification: str | None = None,
+    status: str | None = None,
+    caller_service: str | None = None,
+    permission: str | None = None,
+    target_service: str = "authorization",
+    issuer: str = "uhms-service",
+    ttl_seconds: int = 60,
+) -> str:
+    """Mint a short-lived EdDSA assertion attesting resource ownership, caller, action, and sensitivity."""
+    now = datetime.now(UTC)
+    claims: dict[str, Any] = {
+        "iss": issuer,
+        "sub": f"svc:{owner_service}",
+        "aud": target_service,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(seconds=ttl_seconds)).timestamp()),
+        "jti": str(uuid4()),
+        "token_type": "resource_assertion",
+        "resource_type": resource_type,
+        "resource_id": str(resource_id) if resource_id is not None else None,
+        "tenant_id": str(tenant_id) if tenant_id is not None else None,
+        "branch_id": str(branch_id) if branch_id is not None else None,
+        "department_id": str(department_id) if department_id is not None else None,
+        "owner_user_id": str(owner_user_id) if owner_user_id is not None else None,
+        "assigned_user_ids": [str(u) for u in assigned_user_ids],
+        "created_by": str(created_by) if created_by is not None else None,
+        "classification": classification,
+        "status": status,
+        "caller_service": caller_service,
+        "permission": permission,
+    }
+    return encode_eddsa_jwt(claims, private_key=private_key, kid=kid)
+
+
+def verify_resource_assertion(
+    token: str,
+    *,
+    expected_owner_service: str | None = None,
+    expected_caller_service: str | None = None,
+    target_service: str = "authorization",
+    public_keys: dict[str, Ed25519PublicKey],
+    issuer: str = "uhms-service",
+    key_bindings: dict[str, ServiceKeyBinding] | None = None,
+) -> dict[str, Any]:
+    """Verify signed X-Resource-Assertion enforcing `kid`-to-owner cryptographic binding & claim integrity."""
+    try:
+        header = jwt.get_unverified_header(token)
+    except InvalidTokenError as exc:
+        raise ForbiddenException("Invalid resource assertion.", error_code="ATTRIBUTE_AUTHORITY_DENIED") from exc
+
+    kid = header.get("kid")
+    if header.get("alg") != "EdDSA" or not isinstance(kid, str) or kid not in public_keys:
+        raise ForbiddenException(
+            "Unrecognized resource assertion signing key.",
+            error_code="ATTRIBUTE_AUTHORITY_DENIED",
+        )
+
+    try:
+        binding = resolve_service_key_binding(kid, key_bindings)
+    except UnauthenticatedException as exc:
+        raise ForbiddenException(exc.message, error_code="ATTRIBUTE_AUTHORITY_DENIED") from exc
+
+    if "resource_assertion" not in binding.purposes:
+        raise ForbiddenException(
+            "Signing key is not authorized for resource assertions.",
+            error_code="ATTRIBUTE_AUTHORITY_DENIED",
+        )
+
+    try:
+        payload = decode_eddsa_jwt(
+            token,
+            public_key=public_keys[kid],
+            issuer=issuer,
+            audience=target_service,
+            expected_token_type="resource_assertion",
+            required_claims=(
+                "exp",
+                "iat",
+                "sub",
+                "iss",
+                "aud",
+                "jti",
+                "token_type",
+                "resource_type",
+                "resource_id",
+                "tenant_id",
+                "caller_service",
+                "permission",
+            ),
+        )
+    except UnauthenticatedException as exc:
+        raise ForbiddenException(exc.message, error_code="ATTRIBUTE_AUTHORITY_DENIED") from exc
+
+    sub = str(payload.get("sub", ""))
+    if not sub.startswith("svc:") or len(sub) <= 4:
+        raise ForbiddenException("Invalid resource assertion subject.", error_code="ATTRIBUTE_AUTHORITY_DENIED")
+    owner_service = sub[4:]
+    if owner_service != binding.service_name:
+        raise ForbiddenException(
+            "Resource assertion signing key cannot claim another owning service.",
+            error_code="ATTRIBUTE_AUTHORITY_DENIED",
+        )
+    if expected_owner_service is not None and owner_service != expected_owner_service:
+        raise ForbiddenException(
+            "Resource assertion issuer does not own target resource type.",
+            error_code="ATTRIBUTE_AUTHORITY_DENIED",
+        )
+    for req_field in ("resource_type", "resource_id", "tenant_id", "caller_service", "permission"):
+        val = payload.get(req_field)
+        if not isinstance(val, str) or not val.strip():
+            raise ForbiddenException(
+                f"Resource assertion missing required claim '{req_field}'.",
+                error_code="ATTRIBUTE_AUTHORITY_DENIED",
+            )
+    try:
+        UUID(str(payload["tenant_id"]))
+    except (ValueError, TypeError) as exc:
+        raise ForbiddenException("Malformed resource assertion tenant_id.", error_code="ATTRIBUTE_AUTHORITY_DENIED") from exc
+    if expected_caller_service is not None and payload["caller_service"] != expected_caller_service:
+        raise ForbiddenException(
+            "Resource assertion caller_service mismatch.",
+            error_code="ATTRIBUTE_AUTHORITY_DENIED",
+        )
+    try:
+        UUID(str(payload["jti"]))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ForbiddenException("Malformed resource assertion jti.", error_code="ATTRIBUTE_AUTHORITY_DENIED") from exc
+    payload["owner_service"] = owner_service
+    return payload
 
 
 def generate_aes256_key_b64() -> str:
@@ -928,6 +1179,7 @@ async def validate_tenant_context_token(
         service_name=actor.service_name,
         tenant_id=tenant_id,
         branch_id=branch_id,
+        amr=actor.amr,
         correlation_id=actor.correlation_id,
     )
 
@@ -999,6 +1251,9 @@ async def get_service_caller(request: Request) -> str:
     service_keys: dict[str, Ed25519PublicKey] = getattr(
         request.app.state, "service_public_keys", {}
     )
+    key_bindings: dict[str, ServiceKeyBinding] | None = getattr(
+        request.app.state, "service_key_bindings", None
+    )
     settings = getattr(request.app.state, "settings", None)
     target_service = getattr(settings, "SERVICE_NAME", "")
     issuer = getattr(settings, "SERVICE_TOKEN_ISSUER", "uhms-service")
@@ -1007,6 +1262,7 @@ async def get_service_caller(request: Request) -> str:
         target_service=target_service,
         public_keys=service_keys,
         issuer=issuer,
+        key_bindings=key_bindings,
     )
 
 
@@ -1030,7 +1286,7 @@ async def require_authenticated_user(request: Request) -> ActorContext:
 
 
 async def require_service_identity(request: Request) -> ActorContext:
-    """FastAPI dependency requiring a verified internal service caller."""
+    """FastAPI dependency requiring a verified internal service caller with `kid` key binding."""
     caller = await get_service_caller(request)
     correlation_id = getattr(request.state, "correlation_id", None) or get_correlation_id()
 
@@ -1040,12 +1296,19 @@ async def require_service_identity(request: Request) -> ActorContext:
         service_keys: dict[str, Ed25519PublicKey] = getattr(
             request.app.state, "service_public_keys", {}
         )
+        key_bindings: dict[str, ServiceKeyBinding] | None = getattr(
+            request.app.state, "service_key_bindings", None
+        )
         settings = getattr(request.app.state, "settings", None)
         target_service = getattr(settings, "SERVICE_NAME", "")
+        actor_issuer = getattr(settings, "ACTOR_ASSERTION_ISSUER", "uhms-gateway")
         actor = verify_actor_assertion(
             token,
             target_service=target_service,
             public_keys=service_keys,
+            issuer=actor_issuer,
+            key_bindings=key_bindings,
+            expected_signer_service=caller,
         )
         return ActorContext(
             user_id=actor.user_id,
@@ -1054,6 +1317,7 @@ async def require_service_identity(request: Request) -> ActorContext:
             service_name=caller,
             tenant_id=actor.tenant_id,
             branch_id=actor.branch_id,
+            amr=actor.amr,
             correlation_id=correlation_id or actor.correlation_id,
         )
 
