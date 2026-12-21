@@ -7,7 +7,7 @@ const envSchema = z.object({
     .string()
     .trim()
     .url("VITE_API_BASE_URL must be a valid URL")
-    .default("http://localhost:8000")
+    .default("http://localhost:8080")
     .transform((url) => url.replace(/\/+$/, "")),
   VITE_API_TIMEOUT_MS: z.coerce.number().int().positive().max(120_000).default(15_000),
 });
