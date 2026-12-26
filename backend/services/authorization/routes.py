@@ -37,6 +37,9 @@ from services.authorization.schemas import (
     EvaluateRequest,
     InternalPermissionSyncRequest,
     InternalPermissionSyncResponse,
+    InternalPlatformAssignmentRequest,
+    InternalPlatformRevokeRequest,
+    InternalPlatformRevokeResponse,
     MyPermissionsResponse,
     PermissionPublic,
     RoleAssignmentCreateRequest,
@@ -546,6 +549,62 @@ async def internal_bootstrap_owner(
     return success_response(res, message="Hospital bootstrap owner provisioned.", **_meta(request))
 
 
+@internal_router.post(
+    "/platform/assignments",
+    response_model=ApiResponse[AssignmentPublic],
+)
+async def internal_grant_platform_assignment(
+    request: Request,
+    payload: InternalPlatformAssignmentRequest,
+    caller: ActorContext = Depends(require_service_identity),
+    session: AsyncSession = Depends(get_internal_db_session),
+    svc: AuthorizationService = Depends(_svc),
+) -> ApiResponse[AssignmentPublic]:
+    if caller.service_name not in ("platform", "authorization"):
+        raise ForbiddenException(
+            "Unauthorized caller for platform role assignment.",
+            error_code="CALLER_SERVICE_UNTRUSTED",
+        )
+    res = await svc.grant_platform_assignment_internal(
+        session,
+        user_id=payload.user_id,
+        role_code=payload.role_code,
+        actor_user_id=payload.actor_user_id or caller.user_id,
+        reason=payload.reason,
+    )
+    return success_response(res, message="Platform role assigned.", **_meta(request))
+
+
+@internal_router.delete(
+    "/platform/assignments/{user_id}",
+    response_model=ApiResponse[InternalPlatformRevokeResponse],
+)
+async def internal_revoke_platform_assignments(
+    request: Request,
+    user_id: UUID,
+    payload: InternalPlatformRevokeRequest | None = None,
+    caller: ActorContext = Depends(require_service_identity),
+    session: AsyncSession = Depends(get_internal_db_session),
+    svc: AuthorizationService = Depends(_svc),
+) -> ApiResponse[InternalPlatformRevokeResponse]:
+    if caller.service_name not in ("platform", "authorization"):
+        raise ForbiddenException(
+            "Unauthorized caller for platform role revocation.",
+            error_code="CALLER_SERVICE_UNTRUSTED",
+        )
+    revoked = await svc.revoke_platform_assignments_internal(
+        session,
+        user_id=user_id,
+        actor_user_id=(payload.actor_user_id if payload else None) or caller.user_id,
+        reason=(payload.reason if payload else "Platform operator revoked"),
+    )
+    return success_response(
+        InternalPlatformRevokeResponse(user_id=user_id, revoked_count=revoked),
+        message="Platform assignments revoked.",
+        **_meta(request),
+    )
+
+
 @internal_router.get("/tenants/{tenant_id}/rollout", response_model=ApiResponse[TenantRolloutPublic])
 async def internal_get_tenant_rollout(
     request: Request,
@@ -557,7 +616,7 @@ async def internal_get_tenant_rollout(
     from sqlalchemy import select
     from services.authorization.models import BootstrapStatus, RolloutEnforcementMode, TenantRolloutState
 
-    if caller.service_name not in ("tenant", "gateway", "authorization"):
+    if caller.service_name not in ("tenant", "gateway", "authorization", "platform"):
         raise ForbiddenException("Caller cannot query tenant rollout state.", error_code="CALLER_SERVICE_UNTRUSTED")
     row = (
         await session.execute(select(TenantRolloutState).where(TenantRolloutState.tenant_id == tenant_id))

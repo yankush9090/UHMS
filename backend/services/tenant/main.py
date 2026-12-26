@@ -69,7 +69,11 @@ async def _auth_event_consumer_loop(
 
             queue, _ = await rabbitmq_manager.declare_service_queue(
                 "tenant.auth_events",
-                binding_keys=("auth.user.status_changed.v1", "authorization.rollout.updated.v1"),
+                binding_keys=(
+                    "auth.user.status_changed.v1",
+                    "authorization.rollout.updated.v1",
+                    "platform.subscription.limits_updated.v1",
+                ),
                 prefetch_count=10,
             )
 

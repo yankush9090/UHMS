@@ -442,3 +442,24 @@ class DlqReplayResponse(BaseModel):
     replayed: int
     quarantined: int = 0
     failed: int
+
+
+class InternalPlatformAssignmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: UUID
+    role_code: str = Field(min_length=3, max_length=64)
+    reason: str = Field(default="Platform operator provisioned", min_length=3, max_length=255)
+    actor_user_id: UUID | None = None
+
+
+class InternalPlatformRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="Platform operator suspended or deactivated", min_length=3, max_length=255)
+    actor_user_id: UUID | None = None
+
+
+class InternalPlatformRevokeResponse(BaseModel):
+    user_id: UUID
+    revoked_count: int

@@ -33,6 +33,8 @@ from services.tenant.schemas import (
     HospitalSettingsUpdateRequest,
     InternalContextVerifyRequest,
     InternalContextVerifyResponse,
+    InternalHospitalLimitsUpdateRequest,
+    InternalHospitalUsageResponse,
     InternalLifecycleRequest,
     InternalOnboardHospitalRequest,
     InternalOnboardHospitalResponse,
@@ -819,6 +821,63 @@ async def internal_sync_rollout_mode(
     return success_response(
         data,
         message="Hospital rollout mode updated.",
+        correlation_id=get_correlation_id(),
+        service=settings.SERVICE_NAME,
+        version=settings.SERVICE_VERSION,
+    )
+
+
+@internal_router.patch(
+    "/hospitals/{tenant_id}/limits",
+    response_model=ApiResponse[HospitalPublic],
+    summary="Update hospital subscription limits from Platform control plane",
+)
+async def internal_update_hospital_limits(
+    tenant_id: UUID,
+    body: InternalHospitalLimitsUpdateRequest,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    caller: ActorContext = Depends(require_service_identity),
+    db_session: AsyncSession = Depends(get_internal_db_session),
+) -> ApiResponse[HospitalPublic]:
+    if caller.service_name not in ("platform", "tenant"):
+        raise ForbiddenException("Unauthorized caller for tenant limits update.", error_code="CALLER_SERVICE_UNTRUSTED")
+    settings: TenantSettings = request.app.state.settings
+    data = await _get_tenant_service(request).update_hospital_limits_internal(
+        db_session,
+        tenant_id=tenant_id,
+        payload=body,
+        caller_service=caller.service_name or "unknown",
+        idempotency_key=idempotency_key,
+        correlation_id=get_correlation_id(),
+    )
+    return success_response(
+        data,
+        message="Hospital limits updated.",
+        correlation_id=get_correlation_id(),
+        service=settings.SERVICE_NAME,
+        version=settings.SERVICE_VERSION,
+    )
+
+
+@internal_router.get(
+    "/hospitals/{tenant_id}/usage",
+    response_model=ApiResponse[InternalHospitalUsageResponse],
+    summary="Authoritative branch and user usage counts for Platform reconciliation",
+)
+async def internal_get_hospital_usage(
+    tenant_id: UUID,
+    request: Request,
+    caller: ActorContext = Depends(require_service_identity),
+    db_session: AsyncSession = Depends(get_internal_db_session),
+) -> ApiResponse[InternalHospitalUsageResponse]:
+    if caller.service_name not in ("platform", "tenant"):
+        raise ForbiddenException("Unauthorized caller for tenant usage lookup.", error_code="CALLER_SERVICE_UNTRUSTED")
+    settings: TenantSettings = request.app.state.settings
+    data = await _get_tenant_service(request).get_hospital_usage_internal(db_session, tenant_id=tenant_id)
+    return success_response(
+        data,
+        message="Hospital usage retrieved.",
         correlation_id=get_correlation_id(),
         service=settings.SERVICE_NAME,
         version=settings.SERVICE_VERSION,

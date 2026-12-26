@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import os
 import re
@@ -15,12 +16,14 @@ from uuid import UUID, uuid4
 
 import httpx
 import jwt
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hmac as crypto_hmac, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.hashes import SHA1, SHA256
+from cryptography.hazmat.primitives.twofactor.totp import TOTP
 from fastapi import Request
 from jwt.exceptions import InvalidTokenError
 from redis.exceptions import RedisError
@@ -55,6 +58,8 @@ RESERVED_INTERNAL_HEADERS = frozenset(
         "x-internal-actor",
         "x-tenant-context",
         "x-amr",
+        "x-mfa-verified-at",
+        "x-auth-time",
         "x-roles",
         "x-permissions",
         "x-break-glass",
@@ -356,6 +361,8 @@ async def validate_user_access_token(
     if isinstance(raw_amr, list | tuple):
         amr_tuple = tuple(str(item).strip() for item in raw_amr if isinstance(item, str) and item.strip())
 
+    mfa_verified_at = _parse_optional_utc_timestamp(payload.get("mfa_verified_at"))
+
     return ActorContext(
         user_id=user_id,
         session_id=session_id,
@@ -363,6 +370,7 @@ async def validate_user_access_token(
         tenant_id=UUID(str(payload["tenant_id"])) if payload.get("tenant_id") else None,
         branch_id=UUID(str(payload["branch_id"])) if payload.get("branch_id") else None,
         amr=amr_tuple,
+        mfa_verified_at=mfa_verified_at,
         correlation_id=get_correlation_id(),
     )
 
@@ -462,6 +470,7 @@ def mint_actor_assertion(
         "tenant_id": str(actor.tenant_id) if actor.tenant_id else None,
         "branch_id": str(actor.branch_id) if actor.branch_id else None,
         "amr": list(actor.amr),
+        "mfa_verified_at": actor.mfa_verified_at,
         "correlation_id": actor.correlation_id,
     }
     return encode_eddsa_jwt(claims, private_key=private_key, kid=kid)
@@ -508,6 +517,8 @@ def verify_actor_assertion(
     if isinstance(raw_amr, list | tuple):
         amr_tuple = tuple(str(item).strip() for item in raw_amr if isinstance(item, str) and item.strip())
 
+    mfa_verified_at = _parse_optional_utc_timestamp(payload.get("mfa_verified_at"))
+
     return ActorContext(
         user_id=UUID(payload["user_id"]) if payload.get("user_id") else None,
         session_id=UUID(payload["session_id"]) if payload.get("session_id") else None,
@@ -516,6 +527,7 @@ def verify_actor_assertion(
         tenant_id=UUID(payload["tenant_id"]) if payload.get("tenant_id") else None,
         branch_id=UUID(payload["branch_id"]) if payload.get("branch_id") else None,
         amr=amr_tuple,
+        mfa_verified_at=mfa_verified_at,
         correlation_id=payload.get("correlation_id"),
     )
 
@@ -689,6 +701,113 @@ def encrypt_outbox_payload(
         "nonce": _b64url_encode(nonce),
         "ciphertext": _b64url_encode(ciphertext),
     }
+
+
+def _parse_optional_utc_timestamp(raw_val: Any) -> int | None:
+    """Strictly parse an optional non-future UTC epoch timestamp."""
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+        raise UnauthenticatedException("Invalid MFA verification timestamp.")
+    now_ts = int(datetime.now(UTC).timestamp())
+    if raw_val <= 0 or raw_val > now_ts + 30:
+        raise UnauthenticatedException("Invalid MFA verification timestamp.")
+    return raw_val
+
+
+def encrypt_aead_secret(
+    plaintext: bytes,
+    *,
+    key_b64: str,
+    enc_kid: str = "mfa-enc-v1",
+    aad_context: str = "",
+) -> dict[str, str]:
+    """Encrypt secret bytes using AES-256-GCM bound to explicit context AAD."""
+    key_bytes = _b64url_decode(key_b64)
+    if len(key_bytes) != 32:
+        raise ValueError("AES-256-GCM key must decode to 32 bytes.")
+    nonce = os.urandom(12)
+    aad = f"{enc_kid}:{aad_context}".encode("utf-8")
+    ciphertext = AESGCM(key_bytes).encrypt(nonce, plaintext, aad)
+    return {
+        "enc_alg": "AES-256-GCM",
+        "enc_kid": enc_kid,
+        "nonce": _b64url_encode(nonce),
+        "ciphertext": _b64url_encode(ciphertext),
+    }
+
+
+def decrypt_aead_secret(
+    encrypted: dict[str, Any],
+    *,
+    key_b64: str,
+    aad_context: str = "",
+) -> bytes:
+    """Decrypt AES-256-GCM secret bytes and verify AAD context binding."""
+    if encrypted.get("enc_alg") != "AES-256-GCM":
+        raise ValueError("Unsupported encryption algorithm.")
+    key_bytes = _b64url_decode(key_b64)
+    if len(key_bytes) != 32:
+        raise ValueError("AES-256-GCM key must decode to 32 bytes.")
+    nonce = _b64url_decode(str(encrypted["nonce"]))
+    ciphertext = _b64url_decode(str(encrypted["ciphertext"]))
+    aad = f"{encrypted['enc_kid']}:{aad_context}".encode("utf-8")
+    return AESGCM(key_bytes).decrypt(nonce, ciphertext, aad)
+
+
+def generate_totp_secret() -> bytes:
+    """Generate a 20-byte cryptographic random TOTP seed (160 bits per RFC 6238)."""
+    return os.urandom(20)
+
+
+def build_totp_provisioning_uri(
+    secret_bytes: bytes,
+    *,
+    account_name: str,
+    issuer: str = "UHMS",
+) -> str:
+    """Build standard Base32 otpauth://totp/ URI without logging raw secret."""
+    from urllib.parse import quote
+
+    b32 = base64.b32encode(secret_bytes).decode("ascii").rstrip("=")
+    label = quote(f"{issuer}:{account_name}")
+    return f"otpauth://totp/{label}?secret={b32}&issuer={quote(issuer)}&algorithm=SHA1&digits=6&period=30"
+
+
+def verify_totp_code(
+    secret_bytes: bytes,
+    code: str,
+    *,
+    now_ts: int | None = None,
+    skew_steps: int = 1,
+    period: int = 30,
+) -> int | None:
+    """Verify 6-digit RFC 6238 TOTP code in constant time, returning matched time_step or None."""
+    cleaned = code.strip()
+    if len(cleaned) != 6 or not cleaned.isascii() or not cleaned.isdigit():
+        return None
+    ts = int(time.time()) if now_ts is None else int(now_ts)
+    current_step = ts // period
+    totp = TOTP(secret_bytes, 6, SHA1(), period)
+    matched_step: int | None = None
+    code_bytes = cleaned.encode("ascii")
+    for offset in range(-skew_steps, skew_steps + 1):
+        candidate_step = current_step + offset
+        if candidate_step < 0:
+            continue
+        expected = totp.generate(candidate_step * period)
+        if len(expected) == len(code_bytes) and hmac.compare_digest(expected, code_bytes):
+            matched_step = candidate_step
+    return matched_step
+
+
+def hash_recovery_code(raw_code: str, *, key_b64: str) -> str:
+    """Derive a domain-separated HMAC-SHA256 digest for single-use MFA recovery codes."""
+    key_bytes = _b64url_decode(key_b64)
+    normalized = raw_code.strip().upper().replace("-", "")
+    h = crypto_hmac.HMAC(key_bytes, SHA256())
+    h.update(b"uhms-mfa-recovery:" + normalized.encode("utf-8"))
+    return h.finalize().hex()
 
 
 def decrypt_outbox_payload(encrypted: dict[str, str], *, key_b64: str) -> dict[str, Any]:
@@ -1318,6 +1437,7 @@ async def require_service_identity(request: Request) -> ActorContext:
             tenant_id=actor.tenant_id,
             branch_id=actor.branch_id,
             amr=actor.amr,
+            mfa_verified_at=actor.mfa_verified_at,
             correlation_id=correlation_id or actor.correlation_id,
         )
 

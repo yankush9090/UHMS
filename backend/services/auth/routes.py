@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from common.exceptions import ForbiddenException
 from common.logging import get_correlation_id
 from common.redis import RedisManager
 from common.security import (
@@ -20,9 +21,19 @@ from services.auth.database import get_db_session
 from services.auth.schemas import (
     InternalProvisionUserRequest,
     InternalUnlockUserRequest,
+    InternalUserStatusUpdateRequest,
     LoginRequest,
     LogoutAllResponse,
     LogoutResponse,
+    MfaChallengeRequest,
+    MfaChallengeResponse,
+    MfaEnrollConfirmRequest,
+    MfaEnrollConfirmResponse,
+    MfaEnrollRequest,
+    MfaEnrollResponse,
+    MfaFactorPublic,
+    MfaVerifyRequest,
+    MfaVerifyResponse,
     PasswordChangedResponse,
     PasswordChangeRequest,
     PasswordForgotRequest,
@@ -391,6 +402,149 @@ async def reset_password(
     )
 
 
+@public_router.get(
+    "/mfa/factors",
+    response_model=ApiResponse[list[MfaFactorPublic]],
+    summary="List enrolled MFA factors",
+)
+async def list_mfa_factors(
+    request: Request,
+    actor: ActorContext = Depends(_require_auth_user),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[list[MfaFactorPublic]]:
+    assert actor.user_id is not None
+    settings: AuthSettings = request.app.state.settings
+    factors = await _get_auth_service(request).list_mfa_factors(db_session, user_id=actor.user_id)
+    return success_response(
+        factors,
+        message="MFA factors retrieved.",
+        correlation_id=get_correlation_id(),
+        service=settings.SERVICE_NAME,
+        version=settings.SERVICE_VERSION,
+    )
+
+
+@public_router.post(
+    "/mfa/enroll",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ApiResponse[MfaEnrollResponse],
+    summary="Initiate TOTP MFA enrollment",
+)
+async def enroll_mfa(
+    body: MfaEnrollRequest,
+    request: Request,
+    actor: ActorContext = Depends(_require_auth_user),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[MfaEnrollResponse]:
+    assert actor.user_id is not None
+    settings: AuthSettings = request.app.state.settings
+    result = await _get_auth_service(request).enroll_mfa(
+        db_session,
+        user_id=actor.user_id,
+        label=body.label,
+        correlation_id=get_correlation_id(),
+    )
+    return success_response(
+        result,
+        message="MFA enrollment initiated.",
+        correlation_id=get_correlation_id(),
+        service=settings.SERVICE_NAME,
+        version=settings.SERVICE_VERSION,
+    )
+
+
+@public_router.post(
+    "/mfa/enroll/confirm",
+    response_model=ApiResponse[MfaEnrollConfirmResponse],
+    summary="Confirm TOTP MFA enrollment and generate recovery codes",
+)
+async def confirm_mfa_enrollment(
+    body: MfaEnrollConfirmRequest,
+    request: Request,
+    actor: ActorContext = Depends(_require_auth_user),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[MfaEnrollConfirmResponse]:
+    assert actor.user_id is not None
+    settings: AuthSettings = request.app.state.settings
+    result = await _get_auth_service(request).confirm_mfa_enrollment(
+        db_session,
+        _get_redis_manager(request),
+        user_id=actor.user_id,
+        factor_id=body.factor_id,
+        code=body.code,
+        correlation_id=get_correlation_id(),
+    )
+    return success_response(
+        result,
+        message="MFA factor confirmed.",
+        correlation_id=get_correlation_id(),
+        service=settings.SERVICE_NAME,
+        version=settings.SERVICE_VERSION,
+    )
+
+
+@public_router.post(
+    "/mfa/challenge",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ApiResponse[MfaChallengeResponse],
+    summary="Create single-use session-bound MFA challenge",
+)
+async def create_mfa_challenge(
+    body: MfaChallengeRequest,
+    request: Request,
+    actor: ActorContext = Depends(_require_auth_user),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[MfaChallengeResponse]:
+    assert actor.user_id is not None and actor.session_id is not None
+    settings: AuthSettings = request.app.state.settings
+    result = await _get_auth_service(request).create_mfa_challenge(
+        db_session,
+        _get_redis_manager(request),
+        user_id=actor.user_id,
+        session_id=actor.session_id,
+        purpose=body.purpose,
+    )
+    return success_response(
+        result,
+        message="MFA challenge created.",
+        correlation_id=get_correlation_id(),
+        service=settings.SERVICE_NAME,
+        version=settings.SERVICE_VERSION,
+    )
+
+
+@public_router.post(
+    "/mfa/verify",
+    response_model=ApiResponse[MfaVerifyResponse],
+    summary="Verify MFA proof and mint Access JWT with authoritative `mfa_verified_at`",
+)
+async def verify_mfa_challenge(
+    body: MfaVerifyRequest,
+    request: Request,
+    actor: ActorContext = Depends(_require_auth_user),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[MfaVerifyResponse]:
+    assert actor.user_id is not None and actor.session_id is not None
+    settings: AuthSettings = request.app.state.settings
+    result = await _get_auth_service(request).verify_mfa_challenge(
+        db_session,
+        _get_redis_manager(request),
+        user_id=actor.user_id,
+        session_id=actor.session_id,
+        challenge_id=body.challenge_id,
+        code=body.code,
+        recovery_code=body.recovery_code,
+        correlation_id=get_correlation_id(),
+    )
+    return success_response(
+        result,
+        message="MFA verified.",
+        correlation_id=get_correlation_id(),
+        service=settings.SERVICE_NAME,
+        version=settings.SERVICE_VERSION,
+    )
+
+
 @internal_router.post(
     "/users",
     status_code=status.HTTP_201_CREATED,
@@ -447,6 +601,70 @@ async def internal_unlock_user(
     return success_response(
         user,
         message="User account unlocked.",
+        correlation_id=get_correlation_id(),
+        service=settings.SERVICE_NAME,
+        version=settings.SERVICE_VERSION,
+    )
+
+
+@internal_router.get(
+    "/users/lookup",
+    response_model=ApiResponse[UserPublic],
+    summary="Internal user identity lookup by email or user_id",
+)
+async def internal_lookup_user(
+    request: Request,
+    email: str | None = Query(default=None),
+    user_id: UUID | None = Query(default=None),
+    caller_actor: ActorContext = Depends(require_service_identity),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[UserPublic]:
+    if caller_actor.service_name not in ("platform", "auth"):
+        raise ForbiddenException("Unauthorized caller for user lookup.", error_code="CALLER_SERVICE_UNTRUSTED")
+    settings: AuthSettings = request.app.state.settings
+    user = await _get_auth_service(request).lookup_user_internal(
+        db_session,
+        email=email,
+        user_id=user_id,
+    )
+    return success_response(
+        user,
+        message="User identity found.",
+        correlation_id=get_correlation_id(),
+        service=settings.SERVICE_NAME,
+        version=settings.SERVICE_VERSION,
+    )
+
+
+@internal_router.patch(
+    "/users/{user_id}/status",
+    response_model=ApiResponse[UserPublic],
+    summary="Internal user status update with session revocation",
+)
+async def internal_update_user_status(
+    user_id: UUID,
+    body: InternalUserStatusUpdateRequest,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    caller_actor: ActorContext = Depends(require_service_identity),
+    db_session: AsyncSession = Depends(get_db_session),
+) -> ApiResponse[UserPublic]:
+    if caller_actor.service_name not in ("platform", "auth"):
+        raise ForbiddenException("Unauthorized caller for user status update.", error_code="CALLER_SERVICE_UNTRUSTED")
+    settings: AuthSettings = request.app.state.settings
+    user = await _get_auth_service(request).update_user_status_internal(
+        db_session,
+        _get_redis_manager(request),
+        user_id=user_id,
+        payload=body,
+        caller_service=caller_actor.service_name or "unknown",
+        actor_user_id=caller_actor.user_id,
+        idempotency_key=idempotency_key,
+        correlation_id=get_correlation_id(),
+    )
+    return success_response(
+        user,
+        message="User account status updated.",
         correlation_id=get_correlation_id(),
         service=settings.SERVICE_NAME,
         version=settings.SERVICE_VERSION,

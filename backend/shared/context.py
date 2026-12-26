@@ -23,6 +23,7 @@ class ActorContext(BaseModel):
     tenant_id: UUID | None = None
     branch_id: UUID | None = None
     amr: tuple[str, ...] = ()
+    mfa_verified_at: int | None = None
     correlation_id: str | None = None
 
 
