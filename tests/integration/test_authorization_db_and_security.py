@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1954,6 +1956,43 @@ def _make_test_authz_settings(
     return AuthorizationSettings(**params)  # type: ignore[arg-type]
 
 
+# Upper bound for worker-driven conditions. Waits return the moment the condition holds, so a generous
+# deadline costs nothing on a healthy run; it only absorbs CPU/broker contention in the shared Docker VM.
+_WORKER_WAIT_TIMEOUT_SECONDS = 30.0
+
+
+async def _wait_until(
+    predicate: Callable[[], bool | Awaitable[bool]],
+    *,
+    description: str,
+    timeout: float = _WORKER_WAIT_TIMEOUT_SECONDS,
+    interval: float = 0.02,
+) -> None:
+    """Poll a sync/async predicate until truthy, failing with context at a wall-clock deadline."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        result = predicate()
+        if inspect.isawaitable(result):
+            result = await result
+        if result:
+            return
+        if loop.time() >= deadline:
+            pytest.fail(f"Timed out after {timeout:.0f}s waiting for {description}")
+        await asyncio.sleep(interval)
+
+
+@pytest.fixture
+async def isolated_authz() -> AsyncIterator[tuple[str, int]]:
+    """Ephemeral PostgreSQL database + Redis DB so the live compose worker and other tests cannot race.
+
+    The compose `authorization-service` runs its own outbox relay against the shared `authorization.outbox_events`
+    table (`FOR UPDATE SKIP LOCKED`); without isolation it can claim rows a test seeded for its in-process worker.
+    """
+    async with _isolated_authz_db_and_redis() as iso:
+        yield iso
+
+
 async def _cleanup_authz_tenant(tid: UUID, *extra_tids: UUID) -> None:
     admin_db = DatabaseManager(get_settings(service_name="authorization", postgres_schema="authorization"))
     admin_db.connect()
@@ -2627,15 +2666,17 @@ async def _cleanup_authz_processed_events(*event_ids: UUID) -> None:
         await admin_db.dispose()
 
 
-async def test_d5_worker_lifespan_startup_resilience_and_graceful_shutdown() -> None:
+async def test_d5_worker_lifespan_startup_resilience_and_graceful_shutdown(isolated_authz: tuple[str, int]) -> None:
     """D5 (2A): Real `enable_workers=True` starts outbox & consumer tasks, survives loop exceptions, and cancels cleanly."""
-    await asyncio.to_thread(_run_migrations)
+    iso_db, iso_redis_db = isolated_authz
     authz_priv_pem, _ = generate_ed25519_keypair()
     q_name = f"authorization.test_d5a_{uuid4().hex[:8]}"
     rk = f"authorization.worker.d5a{uuid4().hex[:6]}.v1"
     cfg = _make_test_authz_settings(
         authz_priv_pem=authz_priv_pem,
         rabbitmq_enabled=True,
+        POSTGRES_DB=iso_db,
+        REDIS_DB=iso_redis_db,
         AUTHZ_CONSUMER_QUEUE_NAME=q_name,
         AUTHZ_CONSUMER_BINDING_KEYS=(rk,),
         AUTHZ_OUTBOX_POLL_INTERVAL_SECONDS=0.05,
@@ -2648,14 +2689,13 @@ async def test_d5_worker_lifespan_startup_resilience_and_graceful_shutdown() -> 
         async with app.router.lifespan_context(app):
             rmq = app.state.rabbitmq_manager
             svc = app.state.authorization_service
-            assert app.state.outbox_task is not None and not app.state.outbox_task.done()
-            assert app.state.consumer_task is not None and not app.state.consumer_task.done()
+            outbox_task = app.state.outbox_task
+            consumer_task = app.state.consumer_task
+            assert outbox_task is not None and not outbox_task.done()
+            assert consumer_task is not None and not consumer_task.done()
 
-            await asyncio.wait_for(app.state.consumer_ready.wait(), timeout=10.0)
-            for _ in range(40):
-                if app.state.outbox_iterations >= 2:
-                    break
-                await asyncio.sleep(0.05)
+            await asyncio.wait_for(app.state.consumer_ready.wait(), timeout=_WORKER_WAIT_TIMEOUT_SECONDS)
+            await _wait_until(lambda: app.state.outbox_iterations >= 2, description="two outbox relay iterations")
             assert app.state.outbox_iterations >= 2
 
             # Inject a transient exception in outbox sweep -> worker logs, increments error counter, and stays running
@@ -2671,10 +2711,10 @@ async def test_d5_worker_lifespan_startup_resilience_and_graceful_shutdown() -> 
 
             svc.flush_pending_invalidations = _flaky_flush  # type: ignore[method-assign]
             try:
-                for _ in range(40):
-                    if app.state.outbox_errors >= 1 and flush_calls >= 2:
-                        break
-                    await asyncio.sleep(0.05)
+                await _wait_until(
+                    lambda: app.state.outbox_errors >= 1 and flush_calls >= 2,
+                    description="outbox worker to record a swept error and retry",
+                )
                 assert app.state.outbox_errors >= 1
                 assert not app.state.outbox_task.done()
             finally:
@@ -2705,19 +2745,20 @@ async def test_d5_worker_lifespan_startup_resilience_and_graceful_shutdown() -> 
                         payload={"probe": True},
                     )
                 )
-                for _ in range(60):
-                    if app.state.consumer_errors >= 1 and app.state.consumer_messages_handled >= 1:
-                        break
-                    await asyncio.sleep(0.05)
+                await _wait_until(
+                    lambda: app.state.consumer_errors >= 1 and app.state.consumer_messages_handled >= 1,
+                    description="consumer to survive a channel error and handle the redelivered message",
+                )
                 assert app.state.consumer_errors >= 1
                 assert app.state.consumer_messages_handled >= 1
                 assert not app.state.consumer_task.done()
             finally:
                 rmq.handle_incoming_message = orig_handle_msg  # type: ignore[method-assign]
 
-        # Graceful shutdown cancelled and cleared worker tasks
+        # Graceful shutdown cancelled and cleared worker tasks: nothing may keep running in the background
         assert app.state.outbox_task is None
         assert app.state.consumer_task is None
+        assert outbox_task.done() and consumer_task.done()
     finally:
         cleanup_rmq = RabbitMQManager(cfg)
         await cleanup_rmq.connect()
@@ -2727,12 +2768,11 @@ async def test_d5_worker_lifespan_startup_resilience_and_graceful_shutdown() -> 
                 await cleanup_rmq._channel.queue_delete(f"{q_name}.dlq")
         finally:
             await cleanup_rmq.close()
-            await _cleanup_authz_processed_events(noop_evt_id)
 
 
-async def test_d5_transactional_outbox_relay_confirm_retry_and_idempotency() -> None:
+async def test_d5_transactional_outbox_relay_confirm_retry_and_idempotency(isolated_authz: tuple[str, int]) -> None:
     """D5 (2B): Real `_outbox_relay_loop` / `relay_outbox_batch` handles broker confirm failure, retry backoff, and uhms.events publish."""
-    await asyncio.to_thread(_run_migrations)
+    iso_db, iso_redis_db = isolated_authz
     authz_priv_pem, _ = generate_ed25519_keypair()
     q_worker = f"authorization.test_d5b_{uuid4().hex[:8]}"
     q_sub = f"authorization.test_d5b_sub_{uuid4().hex[:8]}"
@@ -2740,6 +2780,8 @@ async def test_d5_transactional_outbox_relay_confirm_retry_and_idempotency() -> 
     cfg = _make_test_authz_settings(
         authz_priv_pem=authz_priv_pem,
         rabbitmq_enabled=True,
+        POSTGRES_DB=iso_db,
+        REDIS_DB=iso_redis_db,
         AUTHZ_CONSUMER_QUEUE_NAME=q_worker,
         AUTHZ_CONSUMER_BINDING_KEYS=(f"authorization.worker.unused{uuid4().hex[:6]}.v1",),
         AUTHZ_OUTBOX_POLL_INTERVAL_SECONDS=0.05,
@@ -2784,18 +2826,25 @@ async def test_d5_transactional_outbox_relay_confirm_retry_and_idempotency() -> 
                 )
                 await s.commit()
 
-            # Wait until first worker attempt fails -> stays PENDING with attempts=1 & last_error (NOT marked PUBLISHED!)
-            for _ in range(60):
+            async def _outbox_row_state() -> tuple[str, int] | None:
                 async with app.state.internal_db_manager.session(tenant_id=tid, internal_service=True) as s:
                     row = await s.get(AuthzOutboxEvent, outbox_id)
-                    if row is not None and row.attempts >= 1:
-                        assert row.status == OutboxStatus.PENDING
-                        assert row.published_at is None
-                        assert "ConnectionError" in (row.last_error or "")
-                        break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail("Outbox worker did not record failed broker attempt")
+                    return None if row is None else (row.status, row.attempts)
+
+            # Wait until first worker attempt fails -> stays PENDING with attempts=1 & last_error (NOT marked PUBLISHED!)
+            async def _attempt_recorded() -> bool:
+                state = await _outbox_row_state()
+                return state is not None and (state[1] >= 1 or state[0] != OutboxStatus.PENDING)
+
+            await _wait_until(_attempt_recorded, description="outbox worker to record the failed broker attempt")
+            async with app.state.internal_db_manager.session(tenant_id=tid, internal_service=True) as s:
+                row = await s.get(AuthzOutboxEvent, outbox_id)
+                assert row is not None
+                assert publish_attempts >= 1
+                assert row.attempts >= 1
+                assert row.status == OutboxStatus.PENDING
+                assert row.published_at is None
+                assert "ConnectionError" in (row.last_error or "")
 
             # Make due immediately so worker retries without waiting the 5s exponential backoff window
             async with app.state.internal_db_manager.session(tenant_id=tid, internal_service=True) as s:
@@ -2805,16 +2854,17 @@ async def test_d5_transactional_outbox_relay_confirm_retry_and_idempotency() -> 
                 await s.commit()
 
             # Worker relays cleanly to `uhms.events` and transitions row to PUBLISHED
-            for _ in range(60):
-                async with app.state.internal_db_manager.session(tenant_id=tid, internal_service=True) as s:
-                    row = await s.get(AuthzOutboxEvent, outbox_id)
-                    if row is not None and row.status == OutboxStatus.PUBLISHED:
-                        assert row.published_at is not None
-                        assert row.attempts == 1
-                        break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail("Outbox worker did not publish recovered outbox event")
+            async def _row_published() -> bool:
+                state = await _outbox_row_state()
+                return state is not None and state[0] == OutboxStatus.PUBLISHED
+
+            await _wait_until(_row_published, description="outbox worker to publish the recovered outbox event")
+            async with app.state.internal_db_manager.session(tenant_id=tid, internal_service=True) as s:
+                row = await s.get(AuthzOutboxEvent, outbox_id)
+                assert row is not None
+                assert row.published_at is not None
+                assert row.attempts == 1
+            assert publish_attempts == 2
 
             delivered = None
             for _ in range(30):
@@ -2843,7 +2893,6 @@ async def test_d5_transactional_outbox_relay_confirm_retry_and_idempotency() -> 
                         await rmq._channel.queue_delete(qn)
             except Exception:
                 pass
-            await _cleanup_authz_tenant(tid)
 
 
 @asynccontextmanager
@@ -3259,15 +3308,17 @@ async def test_d5_consumer_loop_restart_recovery_and_dlq_replay_end_to_end() -> 
                 await cleanup_rmq.close()
 
 
-async def test_a1_worker_readiness_reflects_startup_failure_cancellation_and_recovery() -> None:
+async def test_a1_worker_readiness_reflects_startup_failure_cancellation_and_recovery(isolated_authz: tuple[str, int]) -> None:
     """A1: `/health/ready` reports worker task health (failures, stale/stuck heartbeats, cancellations, recovery) while `/health/live` stays 200."""
-    await asyncio.to_thread(_run_migrations)
+    iso_db, iso_redis_db = isolated_authz
     authz_priv_pem, _ = generate_ed25519_keypair()
     q_name = f"authorization.test_a1_{uuid4().hex[:8]}"
     rk = f"authorization.worker.a1{uuid4().hex[:6]}.v1"
     cfg = _make_test_authz_settings(
         authz_priv_pem=authz_priv_pem,
         rabbitmq_enabled=True,
+        POSTGRES_DB=iso_db,
+        REDIS_DB=iso_redis_db,
         AUTHZ_CONSUMER_QUEUE_NAME=q_name,
         AUTHZ_CONSUMER_BINDING_KEYS=(rk,),
         AUTHZ_OUTBOX_POLL_INTERVAL_SECONDS=0.05,
@@ -3290,16 +3341,25 @@ async def test_a1_worker_readiness_reflects_startup_failure_cancellation_and_rec
         async with app.router.lifespan_context(app):
             svc = app.state.authorization_service
             rmq: RabbitMQManager = app.state.rabbitmq_manager
-            await asyncio.wait_for(app.state.consumer_ready.wait(), timeout=10.0)
-            for _ in range(40):
-                if getattr(app.state, "outbox_last_heartbeat_at", None) is not None:
-                    break
-                await asyncio.sleep(0.05)
+            await asyncio.wait_for(app.state.consumer_ready.wait(), timeout=_WORKER_WAIT_TIMEOUT_SECONDS)
+            await _wait_until(
+                lambda: getattr(app.state, "outbox_last_heartbeat_at", None) is not None,
+                description="first healthy outbox heartbeat",
+            )
             assert app.state.outbox_last_heartbeat_at is not None
 
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+                # The worker heartbeat timeout is deliberately tiny (0.25s) so staleness is testable; on a loaded
+                # Docker VM a healthy iteration can momentarily exceed it. "Ready" is therefore awaited (not sampled).
+                last_ready: dict[str, httpx.Response] = {}
+
+                async def _ready_ok() -> bool:
+                    last_ready["r"] = await client.get("/health/ready")
+                    return last_ready["r"].status_code == 200
+
                 # 1) Normal readiness -> 200 ready
-                r_ok = await client.get("/health/ready")
+                await _wait_until(_ready_ok, description="/health/ready to report 200 with healthy workers")
+                r_ok = last_ready["r"]
                 assert r_ok.status_code == 200, r_ok.text
                 deps_ok = r_ok.json()["dependencies"]
                 assert deps_ok["outbox_worker"]["status"] == "healthy"
@@ -3309,10 +3369,10 @@ async def test_a1_worker_readiness_reflects_startup_failure_cancellation_and_rec
                 orig_flush = svc.flush_pending_invalidations
                 svc.flush_pending_invalidations = AsyncMock(side_effect=RuntimeError("persistent outbox fault"))  # type: ignore[method-assign]
                 try:
-                    for _ in range(60):
-                        if app.state.outbox_consecutive_errors >= 3:
-                            break
-                        await asyncio.sleep(0.05)
+                    await _wait_until(
+                        lambda: app.state.outbox_consecutive_errors >= 3,
+                        description="three consecutive outbox failures",
+                    )
                     assert app.state.outbox_consecutive_errors >= 3
                     r_fail = await client.get("/health/ready")
                     assert r_fail.status_code == 503
@@ -3321,22 +3381,28 @@ async def test_a1_worker_readiness_reflects_startup_failure_cancellation_and_rec
                 finally:
                     svc.flush_pending_invalidations = orig_flush  # type: ignore[method-assign]
 
-                for _ in range(60):
-                    if app.state.outbox_consecutive_errors == 0:
-                        break
-                    await asyncio.sleep(0.05)
-                assert (await client.get("/health/ready")).status_code == 200
+                await _wait_until(
+                    lambda: app.state.outbox_consecutive_errors == 0,
+                    description="outbox consecutive error counter to reset after the fault is cleared",
+                )
+                await _wait_until(_ready_ok, description="/health/ready to recover to 200 after outbox fault")
+                assert last_ready["r"].status_code == 200
 
                 # 3) Outbox worker STUCK indefinitely inside an await -> 503 not_ready & /health/live still 200 -> recovers
                 outbox_stall = asyncio.Event()
+                outbox_stall_entered = asyncio.Event()
 
                 async def _stalled_flush() -> int:
+                    outbox_stall_entered.set()
                     await outbox_stall.wait()
                     return 0
 
                 svc.flush_pending_invalidations = _stalled_flush  # type: ignore[method-assign]
                 try:
-                    await asyncio.sleep(0.35)
+                    # Deterministic: wait until the worker is provably parked inside the stalled await, then let the
+                    # in-flight age exceed the heartbeat timeout (no guess about how soon the loop picks it up).
+                    await asyncio.wait_for(outbox_stall_entered.wait(), timeout=_WORKER_WAIT_TIMEOUT_SECONDS)
+                    await asyncio.sleep(cfg.AUTHZ_WORKER_HEARTBEAT_TIMEOUT_SECONDS + 0.1)
                     r_stalled_ob = await client.get("/health/ready")
                     assert r_stalled_ob.status_code == 503
                     assert r_stalled_ob.json()["dependencies"]["outbox_worker"]["status"] == "unhealthy"
@@ -3345,17 +3411,16 @@ async def test_a1_worker_readiness_reflects_startup_failure_cancellation_and_rec
                     outbox_stall.set()
                     svc.flush_pending_invalidations = orig_flush  # type: ignore[method-assign]
 
-                for _ in range(40):
-                    if (await client.get("/health/ready")).status_code == 200:
-                        break
-                    await asyncio.sleep(0.05)
-                assert (await client.get("/health/ready")).status_code == 200
+                await _wait_until(_ready_ok, description="/health/ready to recover to 200 after outbox stall")
+                assert last_ready["r"].status_code == 200
 
                 # 4) Consumer worker STUCK inside an await processing a message -> 503 not_ready -> recovers when unstuck
                 consumer_stall = asyncio.Event()
+                consumer_stall_entered = asyncio.Event()
                 orig_handle_evt = svc.handle_domain_event
 
                 async def _stalled_handler(event: object) -> bool:
+                    consumer_stall_entered.set()
                     await consumer_stall.wait()
                     return await orig_handle_evt(event)  # type: ignore[arg-type]
 
@@ -3370,7 +3435,8 @@ async def test_a1_worker_readiness_reflects_startup_failure_cancellation_and_rec
                             payload={"probe": True},
                         )
                     )
-                    await asyncio.sleep(0.35)
+                    await asyncio.wait_for(consumer_stall_entered.wait(), timeout=_WORKER_WAIT_TIMEOUT_SECONDS)
+                    await asyncio.sleep(cfg.AUTHZ_WORKER_HEARTBEAT_TIMEOUT_SECONDS + 0.1)
                     r_stalled_c = await client.get("/health/ready")
                     assert r_stalled_c.status_code == 503
                     assert r_stalled_c.json()["dependencies"]["consumer_worker"]["status"] == "unhealthy"
@@ -3379,11 +3445,8 @@ async def test_a1_worker_readiness_reflects_startup_failure_cancellation_and_rec
                     consumer_stall.set()
                     svc.handle_domain_event = orig_handle_evt  # type: ignore[method-assign]
 
-                for _ in range(40):
-                    if (await client.get("/health/ready")).status_code == 200:
-                        break
-                    await asyncio.sleep(0.05)
-                assert (await client.get("/health/ready")).status_code == 200
+                await _wait_until(_ready_ok, description="/health/ready to recover to 200 after consumer stall")
+                assert last_ready["r"].status_code == 200
 
                 # 5) Cancelled/stopped consumer worker -> 503 not_ready & /health/live still 200 -> recovery restores 200
                 orig_task = app.state.consumer_task
@@ -3413,10 +3476,16 @@ async def test_a1_worker_readiness_reflects_startup_failure_cancellation_and_rec
                         retry_delay_seconds=0.05,
                     )
                 )
-                await asyncio.wait_for(app.state.consumer_ready.wait(), timeout=10.0)
-                r_rec = await client.get("/health/ready")
+                await asyncio.wait_for(app.state.consumer_ready.wait(), timeout=_WORKER_WAIT_TIMEOUT_SECONDS)
+                await _wait_until(_ready_ok, description="/health/ready to recover to 200 after consumer restart")
+                r_rec = last_ready["r"]
                 assert r_rec.status_code == 200
                 assert r_rec.json()["dependencies"]["consumer_worker"]["status"] == "healthy"
+                restarted_consumer = app.state.consumer_task
+
+        # Graceful shutdown leaves no worker task running (including the manually restarted consumer)
+        assert app.state.outbox_task is None and app.state.consumer_task is None
+        assert restarted_consumer.done()
     finally:
         cleanup_rmq = RabbitMQManager(cfg)
         await cleanup_rmq.connect()
@@ -3426,7 +3495,6 @@ async def test_a1_worker_readiness_reflects_startup_failure_cancellation_and_rec
                     await cleanup_rmq._channel.queue_delete(qn)
         finally:
             await cleanup_rmq.close()
-            await _cleanup_authz_processed_events(noop_eid)
 
 
 async def test_d1_d3_dlq_replay_security_allowlist_bounds_and_platform_auth() -> None:

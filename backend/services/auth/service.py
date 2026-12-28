@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from common.exceptions import (
     AccountLockedException,
     ConflictException,
+    ForbiddenException,
     InvalidCredentialsException,
     NotFoundException,
     UnauthenticatedException,
@@ -29,28 +30,44 @@ from common.exceptions import (
 from common.outbox import build_outbox_record
 from common.redis import RedisManager
 from common.security import (
+    build_totp_provisioning_uri,
+    decrypt_aead_secret,
     ed25519_public_key_to_jwk,
     encode_eddsa_jwt,
+    encrypt_aead_secret,
     encrypt_outbox_payload,
     enforce_rate_limit,
+    generate_totp_secret,
+    hash_recovery_code,
     load_ed25519_private_key,
     load_ed25519_public_key,
     revoke_session_in_redis,
+    verify_totp_code,
 )
 from services.auth.config import AuthSettings
 from services.auth.models import (
     AccountStatus,
     AuthOutboxEvent,
     AuthProcessedEvent,
+    MfaChallenge,
+    MfaFactorStatus,
+    MfaRecoveryCode,
     PasswordResetToken,
     RefreshToken,
     Session,
     User,
     UserCredential,
+    UserMfaFactor,
 )
 from services.auth.schemas import (
     InternalProvisionUserRequest,
+    InternalUserStatusUpdateRequest,
     LoginRequest,
+    MfaChallengeResponse,
+    MfaEnrollConfirmResponse,
+    MfaEnrollResponse,
+    MfaFactorPublic,
+    MfaVerifyResponse,
     PasswordForgotResponse,
     RefreshResponse,
     SessionPublic,
@@ -145,9 +162,16 @@ class AuthService:
         except VerifyMismatchError:
             return False
 
-    def _mint_access_token(self, user: User, session: Session, *, amr: list[str]) -> str:
+    def _mint_access_token(
+        self,
+        user: User,
+        session: Session,
+        *,
+        amr: list[str],
+        mfa_verified_at: datetime | None = None,
+    ) -> str:
         now = datetime.now(UTC)
-        claims = {
+        claims: dict[str, Any] = {
             "iss": self._settings.AUTH_JWT_ISSUER,
             "aud": self._settings.AUTH_JWT_AUDIENCE,
             "sub": str(user.id),
@@ -161,6 +185,10 @@ class AuthService:
             "amr": amr,
             "ver": user.auth_version,
         }
+        if mfa_verified_at is not None and "mfa" in amr:
+            mfa_ts = int(mfa_verified_at.timestamp())
+            claims["mfa_verified_at"] = mfa_ts
+            claims["auth_time"] = mfa_ts
         return encode_eddsa_jwt(
             claims,
             private_key=self._private_key,
@@ -503,7 +531,15 @@ class AuthService:
         auth_session.last_active_at = now
         await db_session.flush()
 
-        access_token = self._mint_access_token(user, auth_session, amr=["pwd"])
+        # Preserve session's existing `amr` and `mfa_verified_at`; token refresh NEVER resets MFA freshness.
+        session_amr = list(auth_session.amr or ["pwd"])
+        session_mfa_ts = auth_session.mfa_verified_at if "mfa" in session_amr else None
+        access_token = self._mint_access_token(
+            user,
+            auth_session,
+            amr=session_amr,
+            mfa_verified_at=session_mfa_ts,
+        )
         return RefreshResponse(
             access_token=access_token,
             refresh_token=new_raw_refresh,
@@ -906,5 +942,455 @@ class AuthService:
                 },
             )
         )
+        await db_session.flush()
+        return self._to_user_public(user)
+
+    # ------------------------------------------------------------------
+    # Interactive TOTP MFA Enrollment, Challenges & Step-Up Verification
+    # ------------------------------------------------------------------
+
+    def _mfa_encryption_key(self) -> str:
+        key = self._settings.AUTH_MFA_ENCRYPTION_KEY or self._settings.AUTH_OUTBOX_ENCRYPTION_KEY
+        if not key:
+            raise ValidationException("MFA encryption key is not configured.")
+        return key
+
+    async def enroll_mfa(
+        self,
+        db_session: AsyncSession,
+        *,
+        user_id: UUID,
+        label: str,
+        correlation_id: str | None = None,
+    ) -> MfaEnrollResponse:
+        """Initiate TOTP enrollment with AES-256-GCM AAD-bound secret storage."""
+        user = await db_session.scalar(
+            select(User).where(User.id == user_id, User.deleted_at.is_(None)).with_for_update()
+        )
+        if user is None or user.status != AccountStatus.ACTIVE:
+            raise UnauthenticatedException("Active user account required for MFA enrollment.")
+
+        existing_active = await db_session.scalar(
+            select(UserMfaFactor).where(
+                UserMfaFactor.user_id == user_id,
+                UserMfaFactor.factor_type == "totp",
+                UserMfaFactor.status == MfaFactorStatus.ACTIVE,
+            )
+        )
+        if existing_active is not None:
+            raise ConflictException(
+                "An active TOTP factor is already enrolled for this account.",
+                error_code="MFA_ALREADY_ENROLLED",
+            )
+
+        factor_id = uuid4()
+        secret_bytes = generate_totp_secret()
+        encrypted = encrypt_aead_secret(
+            secret_bytes,
+            key_b64=self._mfa_encryption_key(),
+            enc_kid=self._settings.AUTH_MFA_ENCRYPTION_KID,
+            aad_context=f"{user_id}:{factor_id}",
+        )
+        factor = UserMfaFactor(
+            id=factor_id,
+            user_id=user_id,
+            factor_type="totp",
+            label=label.strip(),
+            status=MfaFactorStatus.PENDING_CONFIRMATION,
+            encrypted_secret=encrypted,
+        )
+        db_session.add(factor)
+        db_session.add(
+            build_outbox_record(
+                AuthOutboxEvent,
+                event_name="auth.mfa.enrollment_initiated.v1",
+                correlation_id=correlation_id,
+                payload={"user_id": str(user_id), "factor_id": str(factor_id), "factor_type": "totp"},
+            )
+        )
+        await db_session.flush()
+        uri = build_totp_provisioning_uri(secret_bytes, account_name=user.email, issuer="UHMS")
+        return MfaEnrollResponse(
+            factor_id=factor.id,
+            factor_type=factor.factor_type,
+            label=factor.label,
+            status=factor.status.value,
+            otpauth_uri=uri,
+        )
+
+    async def confirm_mfa_enrollment(
+        self,
+        db_session: AsyncSession,
+        redis_manager: RedisManager | None,
+        *,
+        user_id: UUID,
+        factor_id: UUID,
+        code: str,
+        correlation_id: str | None = None,
+    ) -> MfaEnrollConfirmResponse:
+        """Verify first TOTP code, activate the factor, and generate single-use recovery codes."""
+        await enforce_rate_limit(
+            redis_manager,
+            bucket_key=f"rl:auth:mfa:confirm:{user_id}",
+            max_attempts=self._settings.AUTH_MFA_RATE_LIMIT_MAX,
+            window_seconds=self._settings.AUTH_MFA_RATE_LIMIT_WINDOW_SECONDS,
+        )
+        await db_session.scalar(select(User).where(User.id == user_id).with_for_update())
+        active_existing = await db_session.scalar(
+            select(UserMfaFactor).where(
+                UserMfaFactor.user_id == user_id,
+                UserMfaFactor.status == MfaFactorStatus.ACTIVE,
+            )
+        )
+        if active_existing is not None:
+            raise ConflictException(
+                "An active MFA factor is already enrolled for this user.",
+                error_code="MFA_ALREADY_ENROLLED",
+            )
+        factor = await db_session.scalar(
+            select(UserMfaFactor)
+            .where(UserMfaFactor.id == factor_id, UserMfaFactor.user_id == user_id)
+            .with_for_update()
+        )
+        if factor is None or factor.status != MfaFactorStatus.PENDING_CONFIRMATION:
+            raise NotFoundException("Pending MFA factor not found.")
+
+        key_b64 = self._mfa_encryption_key()
+        secret_bytes = decrypt_aead_secret(
+            factor.encrypted_secret,
+            key_b64=key_b64,
+            aad_context=f"{user_id}:{factor.id}",
+        )
+        matched_step = verify_totp_code(secret_bytes, code)
+        if matched_step is None:
+            raise InvalidCredentialsException("Invalid TOTP verification code.")
+
+        now = datetime.now(UTC)
+        factor.status = MfaFactorStatus.ACTIVE
+        factor.last_used_time_step = matched_step
+        factor.confirmed_at = now
+
+        raw_codes: list[str] = []
+        for _ in range(8):
+            raw = f"{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
+            raw_codes.append(raw)
+            db_session.add(
+                MfaRecoveryCode(
+                    user_id=user_id,
+                    factor_id=factor.id,
+                    code_hash=hash_recovery_code(raw, key_b64=key_b64),
+                )
+            )
+
+        db_session.add(
+            build_outbox_record(
+                AuthOutboxEvent,
+                event_name="auth.mfa.enrolled.v1",
+                correlation_id=correlation_id,
+                payload={"user_id": str(user_id), "factor_id": str(factor.id), "factor_type": "totp"},
+            )
+        )
+        await db_session.flush()
+        return MfaEnrollConfirmResponse(
+            factor_id=factor.id,
+            status=factor.status.value,
+            recovery_codes=raw_codes,
+        )
+
+    async def create_mfa_challenge(
+        self,
+        db_session: AsyncSession,
+        redis_manager: RedisManager | None,
+        *,
+        user_id: UUID,
+        session_id: UUID,
+        purpose: str = "step_up",
+    ) -> MfaChallengeResponse:
+        """Issue a short-lived single-use MFA challenge bound to the authenticated session."""
+        await enforce_rate_limit(
+            redis_manager,
+            bucket_key=f"rl:auth:mfa:challenge:{user_id}",
+            max_attempts=self._settings.AUTH_MFA_RATE_LIMIT_MAX,
+            window_seconds=self._settings.AUTH_MFA_RATE_LIMIT_WINDOW_SECONDS,
+        )
+        active_factor = await db_session.scalar(
+            select(UserMfaFactor).where(
+                UserMfaFactor.user_id == user_id,
+                UserMfaFactor.status == MfaFactorStatus.ACTIVE,
+            )
+        )
+        if active_factor is None:
+            raise ForbiddenException(
+                "No active MFA factor is enrolled for this account.",
+                error_code="MFA_NOT_ENROLLED",
+            )
+
+        ttl = self._settings.AUTH_MFA_CHALLENGE_TTL_SECONDS
+        now = datetime.now(UTC)
+        challenge = MfaChallenge(
+            user_id=user_id,
+            session_id=session_id,
+            purpose=purpose,
+            expires_at=now + timedelta(seconds=ttl),
+        )
+        db_session.add(challenge)
+        await db_session.flush()
+        return MfaChallengeResponse(challenge_id=challenge.id, purpose=challenge.purpose, expires_in=ttl)
+
+    async def verify_mfa_challenge(
+        self,
+        db_session: AsyncSession,
+        redis_manager: RedisManager | None,
+        *,
+        user_id: UUID,
+        session_id: UUID,
+        challenge_id: UUID,
+        code: str | None = None,
+        recovery_code: str | None = None,
+        correlation_id: str | None = None,
+    ) -> MfaVerifyResponse:
+        """Verify MFA proof once, prevent same-window TOTP replay, and stamp session `mfa_verified_at`."""
+        await enforce_rate_limit(
+            redis_manager,
+            bucket_key=f"rl:auth:mfa:verify:{user_id}",
+            max_attempts=self._settings.AUTH_MFA_RATE_LIMIT_MAX,
+            window_seconds=self._settings.AUTH_MFA_RATE_LIMIT_WINDOW_SECONDS,
+        )
+
+        challenge = await db_session.scalar(
+            select(MfaChallenge)
+            .where(MfaChallenge.id == challenge_id, MfaChallenge.user_id == user_id)
+            .with_for_update()
+        )
+        now = datetime.now(UTC)
+        if challenge is None or challenge.consumed_at is not None or challenge.expires_at <= now:
+            raise UnauthenticatedException("Invalid, expired, or already used MFA challenge.")
+        if challenge.session_id is not None and challenge.session_id != session_id:
+            raise ForbiddenException("MFA challenge is not bound to this session.", error_code="MFA_SESSION_MISMATCH")
+        if challenge.attempts >= challenge.max_attempts:
+            raise UnauthenticatedException("MFA challenge maximum attempts exceeded.")
+
+        factor = await db_session.scalar(
+            select(UserMfaFactor)
+            .where(
+                UserMfaFactor.user_id == user_id,
+                UserMfaFactor.status == MfaFactorStatus.ACTIVE,
+            )
+            .with_for_update()
+        )
+        if factor is None:
+            raise ForbiddenException("No active MFA factor is enrolled.", error_code="MFA_NOT_ENROLLED")
+
+        key_b64 = self._mfa_encryption_key()
+        verified = False
+        if code:
+            secret_bytes = decrypt_aead_secret(
+                factor.encrypted_secret,
+                key_b64=key_b64,
+                aad_context=f"{user_id}:{factor.id}",
+            )
+            matched_step = verify_totp_code(secret_bytes, code)
+            if matched_step is not None:
+                if factor.last_used_time_step is not None and matched_step <= factor.last_used_time_step:
+                    challenge.attempts += 1
+                    await db_session.commit()
+                    raise UnauthenticatedException("TOTP code already used in this time window.")
+                factor.last_used_time_step = matched_step
+                verified = True
+        elif recovery_code:
+            digest = hash_recovery_code(recovery_code, key_b64=key_b64)
+            rec = await db_session.scalar(
+                select(MfaRecoveryCode)
+                .where(
+                    MfaRecoveryCode.user_id == user_id,
+                    MfaRecoveryCode.factor_id == factor.id,
+                    MfaRecoveryCode.code_hash == digest,
+                    MfaRecoveryCode.used_at.is_(None),
+                )
+                .with_for_update()
+            )
+            if rec is not None:
+                rec.used_at = now
+                verified = True
+
+        if not verified:
+            challenge.attempts += 1
+            await db_session.commit()
+            raise InvalidCredentialsException("Invalid MFA verification code.")
+
+        challenge.consumed_at = now
+        auth_session = await db_session.scalar(
+            select(Session)
+            .where(Session.id == session_id, Session.user_id == user_id)
+            .with_for_update()
+        )
+        user = await db_session.scalar(
+            select(User).where(User.id == user_id, User.deleted_at.is_(None))
+        )
+        if (
+            auth_session is None
+            or auth_session.revoked_at is not None
+            or auth_session.expires_at <= now
+            or user is None
+            or user.status != AccountStatus.ACTIVE
+        ):
+            raise UnauthenticatedException("Session is no longer active.")
+
+        auth_session.amr = ["pwd", "mfa"]
+        auth_session.mfa_verified_at = now
+        auth_session.last_active_at = now
+
+        db_session.add(
+            build_outbox_record(
+                AuthOutboxEvent,
+                event_name="auth.mfa.verified.v1",
+                correlation_id=correlation_id,
+                payload={
+                    "user_id": str(user_id),
+                    "session_id": str(session_id),
+                    "purpose": challenge.purpose,
+                    "mfa_verified_at": int(now.timestamp()),
+                },
+            )
+        )
+        await db_session.flush()
+
+        access_token = self._mint_access_token(
+            user,
+            auth_session,
+            amr=["pwd", "mfa"],
+            mfa_verified_at=now,
+        )
+        return MfaVerifyResponse(
+            access_token=access_token,
+            expires_in=self._settings.AUTH_ACCESS_TOKEN_TTL_SECONDS,
+            amr=["pwd", "mfa"],
+            mfa_verified_at=int(now.timestamp()),
+        )
+
+    async def list_mfa_factors(self, db_session: AsyncSession, *, user_id: UUID) -> list[MfaFactorPublic]:
+        rows = list(
+            (
+                await db_session.scalars(
+                    select(UserMfaFactor)
+                    .where(
+                        UserMfaFactor.user_id == user_id,
+                        UserMfaFactor.status != MfaFactorStatus.REVOKED,
+                    )
+                    .order_by(UserMfaFactor.created_at.asc())
+                )
+            ).all()
+        )
+        return [
+            MfaFactorPublic(
+                id=row.id,
+                factor_type=row.factor_type,
+                label=row.label,
+                status=row.status.value,
+                confirmed_at=row.confirmed_at,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # Internal Identity Lookup & Operator Status Coordination
+    # ------------------------------------------------------------------
+
+    async def lookup_user_internal(
+        self,
+        db_session: AsyncSession,
+        *,
+        email: str | None = None,
+        user_id: UUID | None = None,
+    ) -> UserPublic:
+        if user_id is not None:
+            user = await db_session.scalar(
+                select(User).where(User.id == user_id, User.deleted_at.is_(None))
+            )
+        elif email is not None:
+            cleaned = email.strip().lower()
+            user = await db_session.scalar(
+                select(User).where(func.lower(User.email) == cleaned, User.deleted_at.is_(None))
+            )
+        else:
+            raise ValidationException("Either 'email' or 'user_id' query parameter is required.")
+
+        if user is None:
+            raise NotFoundException("User identity not found.", error_code="AUTH_USER_NOT_FOUND")
+        return self._to_user_public(user)
+
+    async def update_user_status_internal(
+        self,
+        db_session: AsyncSession,
+        redis_manager: RedisManager | None,
+        *,
+        user_id: UUID,
+        payload: InternalUserStatusUpdateRequest,
+        caller_service: str,
+        actor_user_id: UUID | None,
+        idempotency_key: str | None = None,
+        correlation_id: str | None = None,
+    ) -> UserPublic:
+        """Update global account status and revoke active sessions when suspended/deactivated."""
+        if idempotency_key:
+            idem_event_id = uuid5(_PROVISION_IDEMPOTENCY_NS, f"status:{user_id}:{payload.status}:{idempotency_key}")
+            existing = await db_session.get(AuthProcessedEvent, idem_event_id)
+            if existing is not None:
+                user_existing = await db_session.scalar(
+                    select(User).where(User.id == user_id, User.deleted_at.is_(None))
+                )
+                if user_existing is not None:
+                    return self._to_user_public(user_existing)
+
+        user = await db_session.scalar(
+            select(User).where(User.id == user_id, User.deleted_at.is_(None)).with_for_update()
+        )
+        if user is None:
+            raise NotFoundException("User not found.", error_code="AUTH_USER_NOT_FOUND")
+
+        target_status = AccountStatus(payload.status)
+        previous_status = user.status.value
+        if user.status != target_status:
+            user.status = target_status
+            user.auth_version += 1
+            if target_status == AccountStatus.ACTIVE:
+                user.failed_login_attempts = 0
+                user.last_failed_login_at = None
+                user.locked_until = None
+            elif target_status in (AccountStatus.SUSPENDED, AccountStatus.DEACTIVATED):
+                await self.revoke_all_user_sessions(
+                    db_session,
+                    redis_manager,
+                    user_id=user.id,
+                    reason=f"internal_{target_status.value}",
+                    correlation_id=correlation_id,
+                )
+
+            db_session.add(
+                build_outbox_record(
+                    AuthOutboxEvent,
+                    event_name="auth.user.status_changed.v1",
+                    correlation_id=correlation_id,
+                    payload={
+                        "user_id": str(user.id),
+                        "previous_status": previous_status,
+                        "new_status": target_status.value,
+                        "reason": payload.reason,
+                        "actor_service": caller_service,
+                        "actor_user_id": str(actor_user_id) if actor_user_id else None,
+                    },
+                )
+            )
+
+        if idempotency_key:
+            idem_event_id = uuid5(_PROVISION_IDEMPOTENCY_NS, f"status:{user_id}:{payload.status}:{idempotency_key}")
+            db_session.add(
+                AuthProcessedEvent(
+                    event_id=idem_event_id,
+                    event_name=f"auth.internal.status:{user.id}:{target_status.value}",
+                )
+            )
+
         await db_session.flush()
         return self._to_user_public(user)

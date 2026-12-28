@@ -352,6 +352,93 @@ services:
     networks:
       - uhms-network
 
+  platform-migrate:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: uhms-platform-migrate
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      SERVICE_NAME: platform
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_SCHEMA: platform
+      REDIS_ENABLED: "false"
+      RABBITMQ_ENABLED: "false"
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      PLATFORM_RUNTIME_DB_USER: ${PLATFORM_RUNTIME_DB_USER:-svc_platform_runtime}
+      PLATFORM_RUNTIME_DB_PASSWORD: ${PLATFORM_RUNTIME_DB_PASSWORD:-uhms_svc_platform_runtime_dev_password_change_me}
+      PLATFORM_INTERNAL_DB_USER: ${PLATFORM_INTERNAL_DB_USER:-svc_platform_internal}
+      PLATFORM_INTERNAL_DB_PASSWORD: ${PLATFORM_INTERNAL_DB_PASSWORD:-uhms_svc_platform_internal_dev_password_change_me}
+    command: ["alembic", "-c", "/app/services/platform/alembic.ini", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - uhms-network
+
+  platform-service:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: uhms-platform-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SERVICE_NAME: platform
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${PLATFORM_RUNTIME_DB_USER:-svc_platform_runtime}
+      POSTGRES_PASSWORD: ${PLATFORM_RUNTIME_DB_PASSWORD:-uhms_svc_platform_runtime_dev_password_change_me}
+      POSTGRES_SCHEMA: platform
+      PLATFORM_RUNTIME_DB_USER: ${PLATFORM_RUNTIME_DB_USER:-svc_platform_runtime}
+      PLATFORM_RUNTIME_DB_PASSWORD: ${PLATFORM_RUNTIME_DB_PASSWORD:-uhms_svc_platform_runtime_dev_password_change_me}
+      PLATFORM_INTERNAL_DB_USER: ${PLATFORM_INTERNAL_DB_USER:-svc_platform_internal}
+      PLATFORM_INTERNAL_DB_PASSWORD: ${PLATFORM_INTERNAL_DB_PASSWORD:-uhms_svc_platform_internal_dev_password_change_me}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      AUTH_SERVICE_URL: http://auth-service:8000
+      TENANT_SERVICE_URL: http://tenant-service:8000
+      AUTHORIZATION_SERVICE_URL: http://authorization-service:8000
+      SERVICE_KEY_ID: svc-platform-v1
+      SERVICE_PRIVATE_KEY_PEM: ${PLATFORM_SERVICE_PRIVATE_KEY_PEM:-}
+      PORT: 8000
+    command: ["uvicorn", "services.platform.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "${PLATFORM_SERVICE_PORT:-8004}:8000"
+    depends_on:
+      platform-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+      tenant-service:
+        condition: service_healthy
+      authorization-service:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - uhms-network
+
   gateway:
     build:
       context: .
@@ -370,6 +457,7 @@ services:
       AUTH_SERVICE_URL: http://auth-service:8000
       TENANT_SERVICE_URL: http://tenant-service:8000
       AUTHORIZATION_SERVICE_URL: http://authorization-service:8000
+      PLATFORM_SERVICE_URL: http://platform-service:8000
       PORT: 8000
     command: ["uvicorn", "gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
@@ -382,6 +470,8 @@ services:
       tenant-service:
         condition: service_healthy
       authorization-service:
+        condition: service_healthy
+      platform-service:
         condition: service_healthy
       redis:
         condition: service_healthy

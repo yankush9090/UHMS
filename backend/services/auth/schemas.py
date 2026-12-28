@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 
 class UserPublic(BaseModel):
@@ -133,3 +134,82 @@ class PasswordResetRequest(BaseModel):
 
 class PasswordResetResponse(BaseModel):
     reset: bool = True
+
+
+class MfaEnrollRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(default="Authenticator App", min_length=2, max_length=64)
+
+
+class MfaEnrollResponse(BaseModel):
+    factor_id: UUID
+    factor_type: str
+    label: str
+    status: str
+    otpauth_uri: str
+
+
+class MfaEnrollConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    factor_id: UUID
+    code: str = Field(min_length=6, max_length=12)
+
+
+class MfaEnrollConfirmResponse(BaseModel):
+    factor_id: UUID
+    status: str
+    recovery_codes: list[str]
+
+
+class MfaChallengeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    purpose: Literal["login", "step_up"] = "step_up"
+
+
+class MfaChallengeResponse(BaseModel):
+    challenge_id: UUID
+    purpose: str
+    expires_in: int
+
+
+class MfaVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    challenge_id: UUID
+    code: str | None = Field(default=None, min_length=6, max_length=12)
+    recovery_code: str | None = Field(default=None, min_length=8, max_length=32)
+
+    @model_validator(mode="after")
+    def _require_exactly_one_proof(self) -> MfaVerifyRequest:
+        has_code = bool(self.code and self.code.strip())
+        has_recovery = bool(self.recovery_code and self.recovery_code.strip())
+        if has_code == has_recovery:
+            raise ValueError("Provide either 'code' or 'recovery_code'.")
+        return self
+
+
+class MfaVerifyResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    amr: list[str]
+    mfa_verified_at: int
+
+
+class MfaFactorPublic(BaseModel):
+    id: UUID
+    factor_type: str
+    label: str
+    status: str
+    confirmed_at: datetime | None = None
+    created_at: datetime
+
+
+class InternalUserStatusUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["active", "suspended", "deactivated"]
+    reason: str = Field(min_length=3, max_length=255)

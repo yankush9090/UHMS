@@ -106,11 +106,15 @@ def _is_platform_authorization_route(cleaned_path: str) -> bool:
     return cleaned_path == "authorization/platform" or cleaned_path.startswith("authorization/platform/")
 
 
+def _is_platform_service_route(cleaned_path: str) -> bool:
+    return cleaned_path == "platform" or cleaned_path.startswith("platform/")
+
+
 def _requires_tenant_context(cleaned_path: str) -> bool:
     """Fail-closed classification: tenant/* and non-global authorization/* require X-Tenant-Context."""
     if cleaned_path in _AUTHENTICATED_GLOBAL_PATHS or cleaned_path in _OPTIONAL_TENANT_CONTEXT_PATHS:
         return False
-    if _is_platform_authorization_route(cleaned_path):
+    if _is_platform_authorization_route(cleaned_path) or _is_platform_service_route(cleaned_path):
         return False
     return (
         cleaned_path == "tenant"
@@ -141,6 +145,7 @@ def _resolve_upstream(path: str, settings: GatewaySettings) -> tuple[str, str, s
         ("auth/", "auth", settings.AUTH_SERVICE_URL),
         ("tenant/", "tenant", settings.TENANT_SERVICE_URL),
         ("authorization/", "authorization", settings.AUTHORIZATION_SERVICE_URL),
+        ("platform/", "platform", settings.PLATFORM_SERVICE_URL),
         ("info", "base", settings.BASE_SERVICE_URL),
         ("ping", "base", settings.BASE_SERVICE_URL),
     )
@@ -231,6 +236,7 @@ async def gateway_info(request: Request) -> ApiResponse[GatewayInfo]:
             "auth": settings.AUTH_SERVICE_URL,
             "tenant": settings.TENANT_SERVICE_URL,
             "authorization": settings.AUTHORIZATION_SERVICE_URL,
+            "platform": settings.PLATFORM_SERVICE_URL,
         },
     )
     return success_response(
@@ -298,11 +304,24 @@ async def proxy_api_request(path: str, request: Request) -> Response:
             http_client=client,
         )
         raw_tctx = (request.headers.get(TENANT_CONTEXT_HEADER) or "").strip()
-        if _is_platform_authorization_route(cleaned_path) and raw_tctx:
-            raise ForbiddenException(
-                "X-Tenant-Context is prohibited on platform authorization endpoints.",
-                error_code="TENANT_CONTEXT_NOT_ALLOWED",
-            )
+        if _is_platform_authorization_route(cleaned_path) or _is_platform_service_route(cleaned_path):
+            if raw_tctx:
+                raise ForbiddenException(
+                    "X-Tenant-Context is prohibited on platform endpoints.",
+                    error_code="TENANT_CONTEXT_NOT_ALLOWED",
+                )
+            if "mfa" not in actor.amr:
+                raise ForbiddenException(
+                    "Multi-factor authentication (MFA) assurance is required for platform operations.",
+                    error_code="MFA_REQUIRED",
+                )
+            if request.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+                await enforce_rate_limit(
+                    redis_manager,
+                    bucket_key=f"rl:gw:platform:{actor.user_id}:{client_ip}",
+                    max_attempts=settings.GATEWAY_PLATFORM_RATE_LIMIT_MAX,
+                    window_seconds=settings.GATEWAY_PLATFORM_RATE_LIMIT_WINDOW_SECONDS,
+                )
         must_verify_tctx = _requires_tenant_context(cleaned_path) or (
             cleaned_path in _OPTIONAL_TENANT_CONTEXT_PATHS and bool(raw_tctx)
         )

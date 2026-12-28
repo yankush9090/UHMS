@@ -145,6 +145,25 @@ SERVICE_TRUST_REGISTRY: dict[str, ServiceTrustPolicy] = {
         ),
         allowed_permission_namespaces=frozenset({"authorization", "platform"}),
     ),
+    "platform": ServiceTrustPolicy(
+        owned_resource_types=frozenset(
+            {
+                "platform_operator",
+                "platform_setting",
+                "onboarding_workflow",
+                "subscription_plan",
+                "hospital_subscription",
+                "subscription_invoice",
+                "subscription_ledger_entry",
+                "feature_flag",
+                "tenant_feature_override",
+                "tenant_usage_counter",
+                "platform_audit_log",
+                "platform_hospital",
+            }
+        ),
+        allowed_permission_namespaces=frozenset({"platform"}),
+    ),
     "tenant": ServiceTrustPolicy(
         owned_resource_types=frozenset(
             {
@@ -1094,10 +1113,18 @@ class AuthorizationService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _grant_matches_scope(grant: dict[str, Any], subject: EvaluateSubjectInput, resource: EvaluateResourceInput | None) -> bool:
+    def _grant_matches_scope(
+        grant: dict[str, Any],
+        subject: EvaluateSubjectInput,
+        resource: EvaluateResourceInput | None,
+        *,
+        allow_platform_target_tenant: bool = False,
+    ) -> bool:
         scope_type = grant["scope_type"]
         if scope_type == ScopeType.PLATFORM.value:
-            return subject.tenant_id is None and (resource is None or resource.tenant_id is None)
+            return subject.tenant_id is None and (
+                resource is None or resource.tenant_id is None or allow_platform_target_tenant
+            )
         if scope_type == ScopeType.TENANT.value:
             # Tenant-wide role grant: if a branch_id is present on subject/resource, branch role is not needed
             # unless subject explicitly passed an unmatching branch constraint (never overrides inactive branch verified at gateway/scope).
@@ -1418,8 +1445,14 @@ class AuthorizationService:
         matched_rbac = False
         matched_role_ids: list[UUID] = []
         matched_role_codes: list[str] = []
+        allow_platform_target_tenant = bool(perm_meta.is_platform_only and permission_code.startswith("platform:"))
         for grant in snap.scoped_grants:
-            if permission_code in grant["permissions"] and self._grant_matches_scope(grant, subject, resource):
+            if permission_code in grant["permissions"] and self._grant_matches_scope(
+                grant,
+                subject,
+                resource,
+                allow_platform_target_tenant=allow_platform_target_tenant,
+            ):
                 matched_rbac = True
                 rid_uuid = UUID(grant["role_id"])
                 if rid_uuid not in matched_role_ids:
@@ -3218,6 +3251,164 @@ class AuthorizationService:
         result = await self._load_assignment_public(session, assignment, role.code)
         await self._commit_tenant_mutation(session, tenant_id=None, stale_val=stale_val, target_user_id=payload.user_id)
         return result
+
+    async def grant_platform_assignment_internal(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: UUID,
+        role_code: str,
+        actor_user_id: UUID | None,
+        reason: str,
+    ) -> AssignmentPublic:
+        """Idempotently grant an active platform role to an operator from trusted `platform` service."""
+        role = (
+            await session.execute(
+                select(Role).where(
+                    Role.tenant_id.is_(None),
+                    Role.code == role_code.strip().lower(),
+                    Role.role_category == RoleCategory.PLATFORM,
+                    Role.status == RoleStatus.ACTIVE,
+                    Role.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if role is None:
+            raise ValidationException(f"Platform role '{role_code}' not found or inactive.")
+
+        stale_val, _ = await self._begin_tenant_mutation(None, user_id)
+        existing = (
+            await session.execute(
+                select(RoleAssignment)
+                .where(
+                    RoleAssignment.tenant_id.is_(None),
+                    RoleAssignment.user_id == user_id,
+                    RoleAssignment.role_id == role.id,
+                    RoleAssignment.scope_type == ScopeType.PLATFORM,
+                    RoleAssignment.status == AssignmentStatus.ACTIVE,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            res = await self._load_assignment_public(session, existing, role.code)
+            await self._commit_tenant_mutation(session, tenant_id=None, stale_val=stale_val, target_user_id=user_id)
+            return res
+
+        assignment = RoleAssignment(
+            tenant_id=None,
+            user_id=user_id,
+            role_id=role.id,
+            scope_type=ScopeType.PLATFORM,
+            status=AssignmentStatus.ACTIVE,
+            valid_from=datetime.now(UTC),
+            granted_by=actor_user_id,
+            reason=reason,
+        )
+        session.add(assignment)
+        await session.flush()
+        session.add(
+            build_outbox_record(
+                AuthzOutboxEvent,
+                event_name="authorization.assignment.granted.v1",
+                tenant_id=None,
+                correlation_id=get_correlation_id() or None,
+                payload={
+                    "assignment_id": str(assignment.id),
+                    "tenant_id": None,
+                    "user_id": str(user_id),
+                    "role_code": role.code,
+                    "scope_type": ScopeType.PLATFORM.value,
+                },
+            )
+        )
+        result = await self._load_assignment_public(session, assignment, role.code)
+        await self._commit_tenant_mutation(session, tenant_id=None, stale_val=stale_val, target_user_id=user_id)
+        return result
+
+    async def revoke_platform_assignments_internal(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: UUID,
+        actor_user_id: UUID | None,
+        reason: str,
+    ) -> int:
+        """Revoke all active platform assignments for a user, protecting the last active super admin."""
+        if actor_user_id is not None and actor_user_id == user_id:
+            raise ForbiddenException(
+                "Self-revocation of platform assignments is forbidden.",
+                error_code="SELF_ELEVATION_FORBIDDEN",
+            )
+
+        super_role_id = role_uuid("platform_super_admin")
+        # Serialize concurrent super-admin revocations across requests to prevent two simultaneous
+        # revocations of the last two active super admins from both passing the count check.
+        await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('uhms_authz_super_admin_guard'))"))
+        user_assignments = list(
+            (
+                await session.execute(
+                    select(RoleAssignment)
+                    .where(
+                        RoleAssignment.tenant_id.is_(None),
+                        RoleAssignment.user_id == user_id,
+                        RoleAssignment.scope_type == ScopeType.PLATFORM,
+                        RoleAssignment.status == AssignmentStatus.ACTIVE,
+                    )
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not user_assignments:
+            return 0
+
+        if any(a.role_id == super_role_id for a in user_assignments):
+            other_active_supers = int(
+                (
+                    await session.execute(
+                        select(func.count(func.distinct(RoleAssignment.user_id))).where(
+                            RoleAssignment.tenant_id.is_(None),
+                            RoleAssignment.role_id == super_role_id,
+                            RoleAssignment.scope_type == ScopeType.PLATFORM,
+                            RoleAssignment.status == AssignmentStatus.ACTIVE,
+                            RoleAssignment.user_id != user_id,
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            if other_active_supers < 1:
+                raise ConflictException(
+                    "Cannot revoke the last active platform_super_admin.",
+                    error_code="LAST_SUPER_ADMIN_PROTECTED",
+                )
+
+        stale_val, _ = await self._begin_tenant_mutation(None, user_id)
+        now = datetime.now(UTC)
+        for item in user_assignments:
+            item.status = AssignmentStatus.REVOKED
+            item.revoked_at = now
+            item.revoked_by = actor_user_id
+            item.reason = reason
+            session.add(
+                build_outbox_record(
+                    AuthzOutboxEvent,
+                    event_name="authorization.assignment.revoked.v1",
+                    tenant_id=None,
+                    correlation_id=get_correlation_id() or None,
+                    payload={
+                        "assignment_id": str(item.id),
+                        "tenant_id": None,
+                        "user_id": str(user_id),
+                        "reason": reason,
+                    },
+                )
+            )
+        await session.flush()
+        await self._commit_tenant_mutation(session, tenant_id=None, stale_val=stale_val, target_user_id=user_id)
+        return len(user_assignments)
 
     async def get_tenant_rollout(
         self,

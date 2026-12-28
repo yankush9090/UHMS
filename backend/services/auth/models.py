@@ -4,21 +4,24 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Enum,
     ForeignKey,
     Index,
     Integer,
+    JSON,
     String,
     Text,
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import INET, UUID as PG_UUID
+from sqlalchemy.dialects.postgresql import INET, JSONB, UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from common.models import TimestampMixin, UUIDPrimaryKeyMixin
@@ -34,6 +37,14 @@ class AccountStatus(StrEnum):
     LOCKED = "locked"
     SUSPENDED = "suspended"
     DEACTIVATED = "deactivated"
+
+
+class MfaFactorStatus(StrEnum):
+    """Allowed lifecycle states for user MFA factors."""
+
+    PENDING_CONFIRMATION = "pending_confirmation"
+    ACTIVE = "active"
+    REVOKED = "revoked"
 
 
 class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -140,6 +151,12 @@ class Session(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     last_active_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
+    amr: Mapped[list[str]] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+        default=lambda: ["pwd"],
+    )
+    mfa_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revocation_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -201,6 +218,101 @@ class PasswordResetToken(Base, UUIDPrimaryKeyMixin):
         String(45).with_variant(INET(), "postgresql"),
         nullable=True,
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+
+class UserMfaFactor(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """AES-256-GCM encrypted TOTP MFA factor bound to a user."""
+
+    __tablename__ = "user_mfa_factors"
+    __table_args__ = (
+        Index(
+            "ix_user_mfa_factors_active_uq",
+            "user_id",
+            "factor_type",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+        ),
+        {"schema": "auth"},
+    )
+
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    factor_type: Mapped[str] = mapped_column(String(24), nullable=False, default="totp")
+    label: Mapped[str] = mapped_column(String(64), nullable=False, default="Authenticator App")
+    status: Mapped[MfaFactorStatus] = mapped_column(
+        Enum(
+            MfaFactorStatus,
+            name="mfa_factor_status",
+            schema="auth",
+            values_callable=lambda enum_cls: [item.value for item in enum_cls],
+        ),
+        nullable=False,
+        default=MfaFactorStatus.PENDING_CONFIRMATION,
+    )
+    encrypted_secret: Mapped[dict[str, Any]] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+    )
+    last_used_time_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class MfaRecoveryCode(Base, UUIDPrimaryKeyMixin):
+    """Single-use HMAC-SHA256 hashed MFA backup recovery code."""
+
+    __tablename__ = "mfa_recovery_codes"
+    __table_args__ = ({"schema": "auth"},)
+
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    factor_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("auth.user_mfa_factors.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+
+class MfaChallenge(Base, UUIDPrimaryKeyMixin):
+    """Short-lived single-use MFA verification challenge bound to user & session."""
+
+    __tablename__ = "mfa_challenges"
+    __table_args__ = ({"schema": "auth"},)
+
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    session_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("auth.sessions.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    purpose: Mapped[str] = mapped_column(String(24), nullable=False, default="step_up")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )

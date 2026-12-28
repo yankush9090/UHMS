@@ -158,3 +158,59 @@ ROLE_PERMISSION_TEMPLATES: dict[str, tuple[str, ...]] = {
     "billing_clerk": ("billing:invoice:create",),
     "billing_approver": ("billing:invoice:approve", "billing:refund:approve"),
 }
+
+# Module 4 (`platform`) extended platform permissions & operator roles (seeded cleanly via 0006).
+PLATFORM_EXTENDED_PERMISSIONS: tuple[SeedPermission, ...] = (
+    SeedPermission("platform:operator:read", "Read platform operator directory", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:operator:manage", "Provision or suspend platform operators", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:config:read", "Read global platform settings", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:config:manage", "Modify global platform settings or replay DLQs", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:hospital:read", "Read cross-tenant hospital directory and workflows", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:subscription:read", "Read SaaS plans, hospital subscriptions, and invoices", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:subscription:manage", "Manage SaaS plans, subscriptions, invoices, and admin ledger", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:entitlement:read", "Read global feature flags and tenant entitlements", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:entitlement:manage", "Manage feature flags, kill switches, and tenant overrides", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:quota:read", "Read tenant usage counters and quota utilization", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:quota:manage", "Override tenant quotas and reconcile usage", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:analytics:read", "Read platform SaaS analytics and revenue rollups", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+    SeedPermission("platform:audit:read", "Read immutable platform administrative audit logs", is_inheritable=False, is_platform_only=True, requires_mfa=True, is_sensitive=True),
+)
+
+PLATFORM_OPS_PERMISSIONS: tuple[str, ...] = (
+    "platform:hospital:read",
+    "platform:hospital:provision",
+    "platform:hospital:lifecycle",
+    "platform:config:read",
+    "platform:entitlement:read",
+    "platform:entitlement:manage",
+    "platform:quota:read",
+    "platform:quota:manage",
+    "platform:audit:read",
+)
+
+PLATFORM_BILLING_ADMIN_PERMISSIONS: tuple[str, ...] = (
+    "platform:hospital:read",
+    "platform:subscription:read",
+    "platform:subscription:manage",
+    "platform:quota:read",
+    "platform:analytics:read",
+    "platform:audit:read",
+)
+
+PLATFORM_SUPPORT_READONLY_PERMISSIONS: tuple[str, ...] = (
+    "platform:operator:read",
+    "platform:config:read",
+    "platform:hospital:read",
+    "platform:subscription:read",
+    "platform:entitlement:read",
+    "platform:quota:read",
+    "platform:analytics:read",
+    "platform:audit:read",
+)
+
+PLATFORM_EXTENDED_ROLE_PERMISSIONS: dict[str, tuple[str, ...]] = {
+    "platform_super_admin": tuple(p.code for p in PLATFORM_EXTENDED_PERMISSIONS),
+    "platform_ops": PLATFORM_OPS_PERMISSIONS,
+    "platform_billing_admin": PLATFORM_BILLING_ADMIN_PERMISSIONS,
+    "platform_support_readonly": PLATFORM_SUPPORT_READONLY_PERMISSIONS,
+}

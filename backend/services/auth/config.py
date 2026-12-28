@@ -36,9 +36,15 @@ class AuthSettings(BaseServiceSettings):
     AUTH_JWT_PRIVATE_KEY_PEM: str | None = None
     AUTH_JWT_PUBLIC_KEYS_JSON: str | None = None
 
-    # Encrypted outbox payload settings (AES-256-GCM)
+    # Encrypted outbox payload & MFA secret storage settings (AES-256-GCM)
     AUTH_OUTBOX_ENCRYPTION_KEY: str | None = None
     AUTH_OUTBOX_ENCRYPTION_KID: str = Field(default="enc-v1", min_length=1)
+    AUTH_MFA_ENCRYPTION_KEY: str | None = None
+    AUTH_MFA_ENCRYPTION_KID: str = Field(default="mfa-enc-v1", min_length=1)
+    AUTH_MFA_CHALLENGE_TTL_SECONDS: int = Field(default=180, ge=30, le=600)
+    AUTH_MFA_FRESHNESS_SECONDS: int = Field(default=900, ge=60, le=3600)
+    AUTH_MFA_RATE_LIMIT_MAX: int = Field(default=10, ge=1, le=200)
+    AUTH_MFA_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=60, ge=10, le=3600)
     AUTH_PASSWORD_RESET_BASE_URL: str = Field(
         default="http://localhost:5173/auth/reset-password", min_length=1
     )
@@ -72,6 +78,8 @@ class AuthSettings(BaseServiceSettings):
                 raise ValueError("AUTH_JWT_PRIVATE_KEY_PEM is required in production.")
             if not self.AUTH_OUTBOX_ENCRYPTION_KEY:
                 raise ValueError("AUTH_OUTBOX_ENCRYPTION_KEY is required in production.")
+            if not self.AUTH_MFA_ENCRYPTION_KEY:
+                raise ValueError("AUTH_MFA_ENCRYPTION_KEY is required in production.")
             if not self.SERVICE_PUBLIC_KEYS_JSON:
                 raise ValueError("SERVICE_PUBLIC_KEYS_JSON is required in production.")
         else:
@@ -80,6 +88,8 @@ class AuthSettings(BaseServiceSettings):
                 self.AUTH_JWT_PRIVATE_KEY_PEM = priv_pem
             if not self.AUTH_OUTBOX_ENCRYPTION_KEY:
                 self.AUTH_OUTBOX_ENCRYPTION_KEY = generate_aes256_key_b64()
+            if not self.AUTH_MFA_ENCRYPTION_KEY:
+                self.AUTH_MFA_ENCRYPTION_KEY = generate_aes256_key_b64()
         return self
 
     def parsed_extra_public_keys(self) -> dict[str, str]:

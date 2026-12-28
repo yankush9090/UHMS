@@ -216,6 +216,28 @@ class InternalRolloutSyncRequest(BaseModel):
     notes: str | None = Field(default=None, max_length=255)
 
 
+class InternalHospitalLimitsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subscription_tier: str | None = Field(default=None, min_length=1, max_length=64)
+    max_branches: int | None = Field(default=None, ge=1, le=5000)
+    max_users: int | None = Field(default=None, ge=1, le=500000)
+    license_expires_at: datetime | None = None
+    clear_license_expiry: bool = False
+    enforce_active_usage: bool = True
+    reason: str = Field(default="Platform subscription sync", min_length=3, max_length=255)
+
+
+class InternalHospitalUsageResponse(BaseModel):
+    tenant_id: UUID
+    branches_active: int
+    memberships_active: int
+    max_branches: int
+    max_users: int
+    subscription_tier: str
+    license_expires_at: datetime | None = None
+
+
 class HospitalSettingsUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
