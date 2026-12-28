@@ -1815,16 +1815,27 @@ class TenantService:
                     select(Hospital).where(Hospital.id == tid, Hospital.deleted_at.is_(None)).with_for_update()
                 )
                 if hospital is not None:
-                    if envelope.payload.get("subscription_tier"):
-                        hospital.subscription_tier = str(envelope.payload["subscription_tier"])
-                    if envelope.payload.get("max_branches") is not None:
-                        hospital.max_branches = int(envelope.payload["max_branches"])
-                    if envelope.payload.get("max_users") is not None:
-                        hospital.max_users = int(envelope.payload["max_users"])
-                    if "license_expires_at" in envelope.payload:
-                        raw_exp = envelope.payload["license_expires_at"]
-                        hospital.license_expires_at = datetime.fromisoformat(raw_exp) if raw_exp else None
-                    await db_session.flush()
+                    event_ts = (
+                        envelope.timestamp.replace(tzinfo=UTC)
+                        if envelope.timestamp.tzinfo is None
+                        else envelope.timestamp.astimezone(UTC)
+                    )
+                    hosp_updated = (
+                        hospital.updated_at.replace(tzinfo=UTC)
+                        if hospital.updated_at.tzinfo is None
+                        else hospital.updated_at.astimezone(UTC)
+                    )
+                    if event_ts >= hosp_updated:
+                        if envelope.payload.get("subscription_tier"):
+                            hospital.subscription_tier = str(envelope.payload["subscription_tier"])
+                        if envelope.payload.get("max_branches") is not None:
+                            hospital.max_branches = int(envelope.payload["max_branches"])
+                        if envelope.payload.get("max_users") is not None:
+                            hospital.max_users = int(envelope.payload["max_users"])
+                        if "license_expires_at" in envelope.payload:
+                            raw_exp = envelope.payload["license_expires_at"]
+                            hospital.license_expires_at = datetime.fromisoformat(raw_exp) if raw_exp else None
+                        await db_session.flush()
 
         db_session.add(
             TenantProcessedEvent(
@@ -1945,16 +1956,27 @@ class TenantService:
     ) -> HospitalPublic:
         """Update hospital subscription limits/quotas from Platform with active-usage guard."""
         limits_ns = UUID("7b2e6f10-4f2d-4c88-8c9d-9e54b18f2201")
-        if idempotency_key:
-            idem_id = uuid5(limits_ns, f"limits:{tenant_id}:{idempotency_key}")
-            if await db_session.get(TenantProcessedEvent, idem_id) is not None:
-                return await self.get_hospital_internal(db_session, tenant_id)
+        req_hash = hashlib.sha256(
+            json.dumps(payload.model_dump(mode="json"), sort_keys=True).encode("utf-8")
+        ).hexdigest()[:24]
+        idem_event_marker = f"tenant.limits:{req_hash}"
 
         hospital = await db_session.scalar(
             select(Hospital).where(Hospital.id == tenant_id, Hospital.deleted_at.is_(None)).with_for_update()
         )
         if hospital is None:
             raise NotFoundException("Hospital not found.", error_code="TENANT_NOT_FOUND")
+
+        if idempotency_key:
+            idem_id = uuid5(limits_ns, f"limits:{tenant_id}:{idempotency_key}")
+            existing_idem = await db_session.get(TenantProcessedEvent, idem_id)
+            if existing_idem is not None:
+                if existing_idem.event_name.startswith("tenant.limits:") and existing_idem.event_name != idem_event_marker:
+                    raise ConflictException(
+                        "Idempotency-Key reused with altered hospital limits payload.",
+                        error_code="IDEMPOTENCY_KEY_CONFLICT",
+                    )
+                return self._to_hospital_public(hospital)
 
         branches_used = int(
             (
@@ -2022,7 +2044,7 @@ class TenantService:
             db_session.add(
                 TenantProcessedEvent(
                     event_id=uuid5(limits_ns, f"limits:{tenant_id}:{idempotency_key}"),
-                    event_name=f"tenant.internal.limits:{tenant_id}",
+                    event_name=idem_event_marker,
                 )
             )
         await db_session.flush()

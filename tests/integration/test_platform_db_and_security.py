@@ -243,6 +243,32 @@ async def test_platform_migrations_dual_roles_force_rls_and_immutable_triggers()
                     text("UPDATE platform.platform_audit_logs SET outcome = 'tampered' WHERE id = :id"),
                     {"id": audit_id},
                 )
+
+        # Verify append-only triggers also protect `subscription_ledger_entries` & `platform_setting_history`
+        async with int_db.session(internal_service=True) as si3:
+            setting_id = uuid4()
+            hist_id = uuid4()
+            await si3.execute(
+                text(
+                    "INSERT INTO platform.platform_settings (id, key, category, value_type, value_json) "
+                    "VALUES (:sid, :k, 'general', 'string', '\"ok\"'::jsonb)"
+                ),
+                {"sid": setting_id, "k": f"imm.test.{uuid4().hex[:6]}"},
+            )
+            await si3.execute(
+                text(
+                    "INSERT INTO platform.platform_setting_history (id, setting_id, setting_key, version, new_value) "
+                    "VALUES (:hid, :sid, 'imm.test', 1, '\"ok\"'::jsonb)"
+                ),
+                {"hid": hist_id, "sid": setting_id},
+            )
+            await si3.commit()
+        async with int_db.session(internal_service=True) as si4:
+            with pytest.raises(DBAPIError):
+                await si4.execute(
+                    text("UPDATE platform.platform_setting_history SET reason = 'tampered' WHERE id = :id"),
+                    {"id": hist_id},
+                )
     finally:
         await rt_db.dispose()
         await int_db.dispose()
@@ -421,16 +447,20 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
             sa_pw = "SuperAdmin!#2026Auth"
 
             # Provision initial super admin in Auth via internal Gateway/Platform token helper
-            plat_tok_auth = mint_service_token(
-                caller_service="platform",
-                target_service="auth",
-                private_key=load_ed25519_private_key(plat_svc_priv),
-                kid="svc-platform-v1",
-            )
+            _plat_priv = load_ed25519_private_key(plat_svc_priv)
+
+            def _plat_svc_tok(target: str) -> str:
+                return mint_service_token(
+                    caller_service="platform",
+                    target_service=target,
+                    private_key=_plat_priv,
+                    kid="svc-platform-v1",
+                )
+
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=auth_app), base_url="http://auth-service") as auth_int:
                 r_sa = await auth_int.post(
                     "/internal/v1/auth/users",
-                    headers={"X-Service-Authorization": f"Bearer {plat_tok_auth}"},
+                    headers={"X-Service-Authorization": f"Bearer {_plat_svc_tok('auth')}"},
                     json={"email": sa_email, "password": sa_pw},
                 )
                 assert r_sa.status_code == 201
@@ -438,7 +468,7 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
 
                 r_nu = await auth_int.post(
                     "/internal/v1/auth/users",
-                    headers={"X-Service-Authorization": f"Bearer {plat_tok_auth}"},
+                    headers={"X-Service-Authorization": f"Bearer {_plat_svc_tok('auth')}"},
                     json={"email": norm_email, "password": sa_pw},
                 )
                 assert r_nu.status_code == 201
@@ -467,16 +497,10 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
                 )
                 await s.commit()
 
-            plat_tok_authz = mint_service_token(
-                caller_service="platform",
-                target_service="authorization",
-                private_key=load_ed25519_private_key(plat_svc_priv),
-                kid="svc-platform-v1",
-            )
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=authz_app), base_url="http://authorization-service") as az_int:
                 r_role = await az_int.post(
                     "/internal/v1/authorization/platform/assignments",
-                    headers={"X-Service-Authorization": f"Bearer {plat_tok_authz}"},
+                    headers={"X-Service-Authorization": f"Bearer {_plat_svc_tok('authorization')}"},
                     json={"user_id": str(sa_uid), "role_code": "platform_super_admin", "reason": "Bootstrap Root SA"},
                 )
                 assert r_role.status_code == 200
@@ -570,9 +594,55 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
             )
             assert r_same_step.status_code == 401
 
-            # Acceptance #3: Direct call to platform without Gateway assertion fails closed
+            # Acceptance #19: Single-use recovery code succeeds once, replay rejected (`401`)
+            r_ch_rec1 = await gw.post(
+                "/api/v1/auth/mfa/challenge",
+                headers={"Authorization": f"Bearer {sa_mfa_tok}"},
+                json={"purpose": "step_up"},
+            )
+            assert r_ch_rec1.status_code == 201
+            r_rec_ok = await gw.post(
+                "/api/v1/auth/mfa/verify",
+                headers={"Authorization": f"Bearer {sa_mfa_tok}"},
+                json={"challenge_id": r_ch_rec1.json()["data"]["challenge_id"], "recovery_code": recovery_codes[0]},
+            )
+            assert r_rec_ok.status_code == 200
+            mfa_ts1 = r_rec_ok.json()["data"]["mfa_verified_at"]
+            r_ch_rec2 = await gw.post(
+                "/api/v1/auth/mfa/challenge",
+                headers={"Authorization": f"Bearer {sa_mfa_tok}"},
+                json={"purpose": "step_up"},
+            )
+            assert r_ch_rec2.status_code == 201
+            r_rec_replay = await gw.post(
+                "/api/v1/auth/mfa/verify",
+                headers={"Authorization": f"Bearer {sa_mfa_tok}"},
+                json={"challenge_id": r_ch_rec2.json()["data"]["challenge_id"], "recovery_code": recovery_codes[0]},
+            )
+            assert r_rec_replay.status_code == 401
+
+            # Acceptance #3: Direct call to platform public & internal endpoints without valid assertion fails closed
             r_direct = await direct_plat.get("/api/v1/platform/operators")
             assert r_direct.status_code == 401
+            r_direct_int = await direct_plat.get("/internal/v1/platform/settings/nonexistent")
+            assert r_direct_int.status_code == 401
+            r_wrong_aud = await direct_plat.get(
+                "/internal/v1/platform/settings/nonexistent",
+                headers={"X-Service-Authorization": f"Bearer {_plat_svc_tok('auth')}"},
+            )
+            assert r_wrong_aud.status_code == 401
+            gw_to_plat_tok = mint_service_token(
+                caller_service="gateway",
+                target_service="platform",
+                private_key=load_ed25519_private_key(gw_svc_priv),
+                kid="svc-gateway-v1",
+            )
+            r_untrusted_caller = await direct_plat.post(
+                "/internal/v1/platform/dlq/replay",
+                headers={"X-Service-Authorization": f"Bearer {gw_to_plat_tok}"},
+                json={"queue_name": "platform.domain_events"},
+            )
+            assert r_untrusted_caller.status_code == 403
 
             # Acceptance #5 & #6: Normal user with recovery code/MFA cannot pass Authorization PDP (`403 PERMISSION_DENIED`)
             r_nl = await gw.post("/api/v1/auth/login", json={"identifier": norm_email, "password": sa_pw})
@@ -784,6 +854,20 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
             )
             assert r_aborted.status_code == 200, r_aborted.text
             assert r_aborted.json()["data"]["status"] == "aborted_compensated"
+            # Replaying POST /onboard for an aborted workflow Idempotency-Key must reject with 409 WORKFLOW_ABORTED
+            r_onb_aborted_replay = await gw.post(
+                "/api/v1/platform/hospitals/onboard",
+                headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": idem_abort},
+                json={
+                    **onboard_body,
+                    "code": wf_abort.hospital_code,
+                    "name": "Abort Care Hospital",
+                    "legal_name": "Abort Care Pvt Ltd",
+                    "owner_email": wf_abort.request_payload_summary["owner_email"],
+                },
+            )
+            assert r_onb_aborted_replay.status_code == 409
+            assert r_onb_aborted_replay.json()["error"]["code"] == "WORKFLOW_ABORTED"
             async with admin_db.session() as s:
                 h_aborted = await s.get(Hospital, abort_tid)
                 assert h_aborted is not None and h_aborted.status == "archived"
@@ -838,10 +922,119 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
                 r_lsa_az = await az_int.request(
                     "DELETE",
                     f"/internal/v1/authorization/platform/assignments/{sa_uid}",
-                    headers={"X-Service-Authorization": f"Bearer {plat_tok_authz}"},
+                    headers={"X-Service-Authorization": f"Bearer {_plat_svc_tok('authorization')}"},
                     json={"reason": "Last SA check", "actor_user_id": str(uuid4())},
                 )
                 assert r_lsa_az.status_code == 409
+
+            # Concurrent last-super-admin race test: add SA2, then concurrently attempt to suspend SA1 & SA2
+            sa2_email = f"sa2-{uuid4().hex[:6]}@uhms.example.com"
+            r_sa2 = await gw.post(
+                "/api/v1/platform/operators",
+                headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": f"op-sa2-{uuid4().hex[:6]}"},
+                json={"email": sa2_email, "display_name": "Super Admin Two", "operator_category": "super_admin", "password": sa_pw},
+            )
+            assert r_sa2.status_code == 201, r_sa2.text
+            sa2_op_id = UUID(r_sa2.json()["data"]["id"])
+            sa2_uid = UUID(r_sa2.json()["data"]["auth_user_id"])
+
+            async def _try_suspend(op_id: UUID) -> str:
+                try:
+                    async with plat_app.state.internal_db_manager.session(internal_service=True) as sr:
+                        await plat_app.state.platform_service.update_operator_status(
+                            sr,
+                            actor=other_admin_actor,
+                            operator_id=op_id,
+                            payload=OperatorStatusUpdateRequest(status="suspended", reason="Concurrent race check"),
+                        )
+                        await sr.commit()
+                    return "ok"
+                except ConflictException as exc:
+                    return exc.error_code
+
+            race_res = await asyncio.gather(_try_suspend(UUID(sa_op_id)), _try_suspend(sa2_op_id))
+            assert sorted(race_res) == ["LAST_SUPER_ADMIN_PROTECTED", "ok"], race_res
+            # Reactivate SA1 cleanly if SA1 was the one suspended in the race, verifying old session was revoked
+            if race_res[0] == "ok":
+                assert (await gw.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {sa_mfa_tok}"})).status_code == 401
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=auth_app), base_url="http://auth-service") as auth_int:
+                    r_react_auth = await auth_int.patch(
+                        f"/internal/v1/auth/users/{sa_uid}/status",
+                        headers={"X-Service-Authorization": f"Bearer {_plat_svc_tok('auth')}"},
+                        json={"status": "active", "reason": "Restore SA1 Auth after race"},
+                    )
+                    assert r_react_auth.status_code == 200
+                async with plat_app.state.internal_db_manager.session(internal_service=True) as sr:
+                    await plat_app.state.platform_service.update_operator_status(
+                        sr,
+                        actor=other_admin_actor,
+                        operator_id=UUID(sa_op_id),
+                        payload=OperatorStatusUpdateRequest(status="active", reason="Restore SA1"),
+                    )
+                    await sr.commit()
+                r_relogin = await gw.post("/api/v1/auth/login", json={"identifier": sa_email, "password": sa_pw})
+                assert r_relogin.status_code == 200
+                sa_pwd_tok = r_relogin.json()["data"]["access_token"]
+                sa_refresh_tok = r_relogin.json()["data"]["refresh_token"]
+                sa_sid = UUID(r_relogin.json()["data"]["session_id"])
+                r_rech = await gw.post(
+                    "/api/v1/auth/mfa/challenge",
+                    headers={"Authorization": f"Bearer {sa_pwd_tok}"},
+                    json={"purpose": "step_up"},
+                )
+                assert r_rech.status_code == 201
+                r_rever = await gw.post(
+                    "/api/v1/auth/mfa/verify",
+                    headers={"Authorization": f"Bearer {sa_pwd_tok}"},
+                    json={"challenge_id": r_rech.json()["data"]["challenge_id"], "recovery_code": recovery_codes[1]},
+                )
+                assert r_rever.status_code == 200
+                sa_mfa_tok = r_rever.json()["data"]["access_token"]
+                mfa_ts1 = r_rever.json()["data"]["mfa_verified_at"]
+            if race_res[1] != "ok":
+                async with plat_app.state.internal_db_manager.session(internal_service=True) as sr:
+                    await plat_app.state.platform_service.update_operator_status(
+                        sr,
+                        actor=other_admin_actor,
+                        operator_id=sa2_op_id,
+                        payload=OperatorStatusUpdateRequest(status="suspended", reason="Clean up SA2 after race test"),
+                    )
+                    await sr.commit()
+            # Also verify concurrent Authorization platform revocation race guard directly
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=authz_app), base_url="http://authorization-service") as az_int:
+                r_regrant = await az_int.post(
+                    "/internal/v1/authorization/platform/assignments",
+                    headers={"X-Service-Authorization": f"Bearer {_plat_svc_tok('authorization')}"},
+                    json={"user_id": str(sa2_uid), "role_code": "platform_super_admin", "reason": "Race regrant"},
+                )
+                assert r_regrant.status_code == 200
+                r_rev1, r_rev2 = await asyncio.gather(
+                    az_int.request(
+                        "DELETE",
+                        f"/internal/v1/authorization/platform/assignments/{sa_uid}",
+                        headers={"X-Service-Authorization": f"Bearer {_plat_svc_tok('authorization')}"},
+                        json={"reason": "Concurrent authz race 1", "actor_user_id": str(uuid4())},
+                    ),
+                    az_int.request(
+                        "DELETE",
+                        f"/internal/v1/authorization/platform/assignments/{sa2_uid}",
+                        headers={"X-Service-Authorization": f"Bearer {_plat_svc_tok('authorization')}"},
+                        json={"reason": "Concurrent authz race 2", "actor_user_id": str(uuid4())},
+                    ),
+                )
+                assert sorted([r_rev1.status_code, r_rev2.status_code]) == [200, 409]
+                if r_rev1.status_code == 200:
+                    await az_int.post(
+                        "/internal/v1/authorization/platform/assignments",
+                        headers={"X-Service-Authorization": f"Bearer {_plat_svc_tok('authorization')}"},
+                        json={"user_id": str(sa_uid), "role_code": "platform_super_admin", "reason": "Restore SA1 role"},
+                    )
+                    await az_int.request(
+                        "DELETE",
+                        f"/internal/v1/authorization/platform/assignments/{sa2_uid}",
+                        headers={"X-Service-Authorization": f"Bearer {_plat_svc_tok('authorization')}"},
+                        json={"reason": "Cleanup SA2 role", "actor_user_id": str(uuid4())},
+                    )
 
             # 5. Acceptance #12 & #13: Invoices, idempotent admin payments, overpayment, immutable triggers, refunds, void
             r_inv = await gw.post(
@@ -852,23 +1045,50 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
             assert r_inv.status_code == 201, r_inv.text
             inv_id = r_inv.json()["data"]["id"]
 
+            # Concurrent identical payment race -> both succeed idempotently with single ledger charge (`amount_paid_minor=6000`)
             pay_k = f"pay-{uuid4().hex[:6]}"
             pay_body = {"amount_minor": 6000, "currency_code": "INR", "payment_reference": f"NEFT-{uuid4().hex[:8]}"}
-            r_p1 = await gw.post(
-                f"/api/v1/platform/invoices/{inv_id}/payments",
-                headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": pay_k},
-                json=pay_body,
+            r_p1, r_p1_conc = await asyncio.gather(
+                gw.post(
+                    f"/api/v1/platform/invoices/{inv_id}/payments",
+                    headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": pay_k},
+                    json=pay_body,
+                ),
+                gw.post(
+                    f"/api/v1/platform/invoices/{inv_id}/payments",
+                    headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": pay_k},
+                    json=pay_body,
+                ),
             )
             assert r_p1.status_code == 200, r_p1.text
+            assert r_p1_conc.status_code == 200, r_p1_conc.text
             assert r_p1.json()["data"]["amount_paid_minor"] == 6000
-            # Replay same Idempotency-Key -> zero double accounting
-            r_p1_rep = await gw.post(
+            assert r_p1_conc.json()["data"]["amount_paid_minor"] == 6000
+            assert len([e for e in r_p1_conc.json()["data"]["ledger_entries"] if e["entry_type"] == "payment"]) == 1
+
+            # Reusing Idempotency-Key with altered amount -> 409 IDEMPOTENCY_KEY_CONFLICT; wrong currency -> 422
+            r_p_conflict = await gw.post(
                 f"/api/v1/platform/invoices/{inv_id}/payments",
                 headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": pay_k},
-                json=pay_body,
+                json={**pay_body, "amount_minor": 3000},
             )
-            assert r_p1_rep.status_code == 200
-            assert r_p1_rep.json()["data"]["amount_paid_minor"] == 6000
+            assert r_p_conflict.status_code == 409
+            r_p_curr = await gw.post(
+                f"/api/v1/platform/invoices/{inv_id}/payments",
+                headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": f"pay-usd-{uuid4().hex[:6]}"},
+                json={"amount_minor": 1000, "currency_code": "USD", "payment_reference": "WIRE-USD"},
+            )
+            assert r_p_curr.status_code == 422
+            assert r_p_curr.json()["error"]["code"] == "CURRENCY_MISMATCH"
+
+            # Apply credit adjustment (2000) & verify remaining balance (amount_paid=8000)
+            r_cred = await gw.post(
+                f"/api/v1/platform/invoices/{inv_id}/credits",
+                headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": f"cred-{uuid4().hex[:6]}"},
+                json={"amount_minor": 2000, "currency_code": "INR", "reason": "Goodwill SLA credit"},
+            )
+            assert r_cred.status_code == 200, r_cred.text
+            assert r_cred.json()["data"]["amount_paid_minor"] == 8000
 
             # Overpayment rejected 422
             r_over = await gw.post(
@@ -880,13 +1100,46 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
 
             # Refund against first payment entry
             pay_entry_id = [e["id"] for e in r_p1.json()["data"]["ledger_entries"] if e["entry_type"] == "payment"][0]
+            # Immutable trigger directly on subscription_ledger_entries
+            async with admin_db.session() as s_imm:
+                with pytest.raises(DBAPIError):
+                    await s_imm.execute(
+                        text("UPDATE platform.subscription_ledger_entries SET amount_minor = 1 WHERE id = :id"),
+                        {"id": UUID(pay_entry_id)},
+                    )
+                    await s_imm.flush()
             r_ref = await gw.post(
                 f"/api/v1/platform/invoices/{inv_id}/refunds",
                 headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": f"ref-{uuid4().hex[:6]}"},
                 json={"target_ledger_entry_id": pay_entry_id, "amount_minor": 6000, "currency_code": "INR", "reason": "Manual refund test"},
             )
             assert r_ref.status_code == 200, r_ref.text
-            assert r_ref.json()["data"]["status"] == "refunded"
+            assert r_ref.json()["data"]["status"] == "partially_refunded"
+
+            # Voiding paid/partially_refunded invoice rejected 409; voiding unpaid open invoice succeeds & analytics net revenue stays 0
+            r_void_forbid = await gw.post(
+                f"/api/v1/platform/invoices/{inv_id}/void",
+                headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": f"void-bad-{uuid4().hex[:6]}"},
+                json={"reason": "Attempt void with prior settlement"},
+            )
+            assert r_void_forbid.status_code == 409
+            r_inv_open = await gw.post(
+                f"/api/v1/platform/hospitals/{tid}/invoices",
+                headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": f"inv2-{uuid4().hex[:6]}"},
+                json={"subtotal_minor": 5000, "discount_minor": 0, "tax_minor": 0, "due_days": 15},
+            )
+            assert r_inv_open.status_code == 201
+            open_inv_id = r_inv_open.json()["data"]["id"]
+            r_void_ok = await gw.post(
+                f"/api/v1/platform/invoices/{open_inv_id}/void",
+                headers={"Authorization": f"Bearer {sa_mfa_tok}", "Idempotency-Key": f"void-ok-{uuid4().hex[:6]}"},
+                json={"reason": "Issued in error"},
+            )
+            assert r_void_ok.status_code == 200
+            assert r_void_ok.json()["data"]["status"] == "void"
+            r_ana = await gw.get("/api/v1/platform/analytics/overview", headers={"Authorization": f"Bearer {sa_mfa_tok}"})
+            assert r_ana.status_code == 200
+            assert r_ana.json()["data"]["collected_revenue_by_currency"].get("INR", 0) == 0
 
             # 6. Acceptance #14 & #15: Commercial Entitlement Precedence, Kill Switch, and PEP Fail-Closed
             fk = f"module.pharm_{uuid4().hex[:4]}.enabled"
@@ -921,6 +1174,39 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
                 with pytest.raises(ForbiddenException) as exc_kill:
                     await ec.check_feature(tenant_id=tid, feature_key=fk)
                 assert exc_kill.value.error_code == "FEATURE_KILL_SWITCH_ACTIVE"
+
+                # Audit failure while attempting to disable kill switch MUST NOT flip Redis kill switch to "0"
+                async with admin_db.session() as s:
+                    await s.execute(
+                        text(
+                            "CREATE OR REPLACE FUNCTION platform.test_block_audit_insert() RETURNS trigger AS $$ "
+                            "BEGIN RAISE EXCEPTION 'simulated_audit_failure'; END; $$ LANGUAGE plpgsql"
+                        )
+                    )
+                    await s.execute(text("DROP TRIGGER IF EXISTS trg_test_block_audit ON platform.platform_audit_logs"))
+                    await s.execute(
+                        text(
+                            "CREATE TRIGGER trg_test_block_audit BEFORE INSERT ON platform.platform_audit_logs "
+                            "FOR EACH ROW EXECUTE FUNCTION platform.test_block_audit_insert()"
+                        )
+                    )
+                    await s.commit()
+                try:
+                    r_ks_audit_fail = await gw.patch(
+                        f"/api/v1/platform/feature-flags/{fk}",
+                        headers={"Authorization": f"Bearer {sa_mfa_tok}"},
+                        json={"kill_switch_active": False, "reason": "Should fail safely"},
+                    )
+                    assert r_ks_audit_fail.status_code == 503
+                    assert r_ks_audit_fail.json()["error"]["code"] == "AUDIT_PERSISTENCE_FAILED"
+                finally:
+                    async with admin_db.session() as s:
+                        await s.execute(text("DROP TRIGGER IF EXISTS trg_test_block_audit ON platform.platform_audit_logs"))
+                        await s.execute(text("DROP FUNCTION IF EXISTS platform.test_block_audit_insert()"))
+                        await s.commit()
+                with pytest.raises(ForbiddenException) as exc_kill_persisted:
+                    await ec.check_feature(tenant_id=tid, feature_key=fk)
+                assert exc_kill_persisted.value.error_code == "FEATURE_KILL_SWITCH_ACTIVE"
 
                 # Redis outage / disconnected client -> fail-closed 503 ENTITLEMENT_DEPENDENCY_UNAVAILABLE
                 unconnected_redis = RedisManager(plat_cfg)
@@ -965,6 +1251,46 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
             )
             assert r_susp_h.status_code == 200
             assert r_susp_h.json()["data"]["lifecycle_status"] == "suspended"
+
+            # Verify Tenant /limits Idempotency-Key conflict detection (`409`) & stale event rejection
+            plat_tok_ten = mint_service_token(
+                caller_service="platform",
+                target_service="tenant",
+                private_key=load_ed25519_private_key(plat_svc_priv),
+                kid="svc-platform-v1",
+            )
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=tenant_app), base_url="http://tenant-service") as ten_int:
+                lim_k = f"lim-idem-{uuid4().hex[:6]}"
+                r_lim1 = await ten_int.patch(
+                    f"/internal/v1/tenant/hospitals/{tid}/limits",
+                    headers={"X-Service-Authorization": f"Bearer {plat_tok_ten}", "Idempotency-Key": lim_k},
+                    json={"max_branches": 12, "reason": "Initial quota sync"},
+                )
+                assert r_lim1.status_code == 200
+                r_lim_conflict = await ten_int.patch(
+                    f"/internal/v1/tenant/hospitals/{tid}/limits",
+                    headers={"X-Service-Authorization": f"Bearer {plat_tok_ten}", "Idempotency-Key": lim_k},
+                    json={"max_branches": 25, "reason": "Altered quota"},
+                )
+                assert r_lim_conflict.status_code == 409
+                assert r_lim_conflict.json()["error"]["code"] == "IDEMPOTENCY_KEY_CONFLICT"
+
+            # Stale `platform.subscription.limits_updated.v1` older than hospital.updated_at is ignored by Tenant consumer
+            async with tenant_app.state.internal_db_manager.session(internal_service=True) as ts:
+                stale_lim_evt = EventEnvelope(
+                    event_name="platform.subscription.limits_updated.v1",
+                    source_service="platform",
+                    timestamp=datetime.now(UTC) - timedelta(hours=2),
+                    payload={"tenant_id": str(tid), "max_branches": 999, "max_users": 99999},
+                )
+                await tenant_app.state.tenant_service.handle_auth_event(
+                    ts,
+                    getattr(tenant_app.state, "redis_manager", None),
+                    stale_lim_evt,
+                )
+                h_after_stale = await ts.get(Hospital, tid)
+                assert h_after_stale is not None and h_after_stale.max_branches == 12
+                await ts.commit()
 
             # 8. Acceptance #20: Session refresh NEVER extends `mfa_verified_at`; stale timestamp -> 403 MFA_STEP_UP_REQUIRED
             r_ref_tok = await gw.post("/api/v1/auth/refresh", json={"refresh_token": sa_refresh_tok})

@@ -1035,6 +1035,18 @@ class AuthService:
             max_attempts=self._settings.AUTH_MFA_RATE_LIMIT_MAX,
             window_seconds=self._settings.AUTH_MFA_RATE_LIMIT_WINDOW_SECONDS,
         )
+        await db_session.scalar(select(User).where(User.id == user_id).with_for_update())
+        active_existing = await db_session.scalar(
+            select(UserMfaFactor).where(
+                UserMfaFactor.user_id == user_id,
+                UserMfaFactor.status == MfaFactorStatus.ACTIVE,
+            )
+        )
+        if active_existing is not None:
+            raise ConflictException(
+                "An active MFA factor is already enrolled for this user.",
+                error_code="MFA_ALREADY_ENROLLED",
+            )
         factor = await db_session.scalar(
             select(UserMfaFactor)
             .where(UserMfaFactor.id == factor_id, UserMfaFactor.user_id == user_id)

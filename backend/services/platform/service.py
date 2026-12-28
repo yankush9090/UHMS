@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from redis.exceptions import RedisError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -533,6 +533,9 @@ class PlatformService:
         operator_id: UUID,
         payload: OperatorStatusUpdateRequest,
     ) -> OperatorPublic:
+        # Serialize concurrent super-admin status transitions to prevent simultaneous removal
+        # of the last two active super admins from both passing under READ COMMITTED.
+        await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('uhms_platform_super_admin_guard'))"))
         target = await session.scalar(
             select(PlatformOperator)
             .where(PlatformOperator.id == operator_id, PlatformOperator.deleted_at.is_(None))
@@ -778,6 +781,8 @@ class PlatformService:
                     raise ConflictException("Idempotency-Key reused with altered onboarding request.", error_code="IDEMPOTENCY_KEY_CONFLICT")
                 if existing.status == "completed":
                     return self._to_workflow_public(existing)
+                if existing.status == "aborted_compensated":
+                    raise ConflictException("Aborted workflow cannot be replayed.", error_code="WORKFLOW_ABORTED")
                 wf_id = existing.id
             else:
                 plan = await s0.scalar(
@@ -1200,7 +1205,6 @@ class PlatformService:
         hdir.source_lifecycle_version += 1
         hdir.last_event_at = datetime.now(UTC)
 
-        await self._bump_entitlement_cache_fence(session, tenant_id=tenant_id)
         await self._write_audit(
             session,
             actor=actor,
@@ -1220,6 +1224,8 @@ class PlatformService:
                 payload={"tenant_id": str(tenant_id), "previous_status": prev_status, "new_status": payload.status, "reason": payload.reason},
             )
         )
+        await session.flush()
+        await self._bump_entitlement_cache_fence(session, tenant_id=tenant_id)
         await session.flush()
         await session.refresh(hdir)
         return self._to_directory_public(hdir)
@@ -1390,6 +1396,19 @@ class PlatformService:
             after_state={"code": plan.code, "is_active": plan.is_active},
         )
         await session.flush()
+        if payload.entitlements is not None:
+            affected_tids = list(
+                (
+                    await session.scalars(
+                        select(HospitalSubscription.tenant_id).where(
+                            HospitalSubscription.plan_id == plan.id,
+                            HospitalSubscription.status.notin_(("cancelled", "expired")),
+                        )
+                    )
+                ).all()
+            )
+            for tid in affected_tids:
+                await self._bump_entitlement_cache_fence(session, tenant_id=tid)
         return self._to_plan_public(plan, ents)
 
     async def get_hospital_subscription(self, session: AsyncSession, *, tenant_id: UUID) -> SubscriptionPublic:
@@ -1415,6 +1434,9 @@ class PlatformService:
     ) -> SubscriptionPublic:
         if not idempotency_key or not idempotency_key.strip():
             raise ValidationException("Idempotency-Key header is required.", error_code="IDEMPOTENCY_KEY_REQUIRED")
+        cleaned_key = idempotency_key.strip()[:128]
+        req_hash = _sha256_canonical({"tenant_id": str(tenant_id), "op": "change_plan", **payload.model_dump(mode="json")})
+
         sub = await session.scalar(
             select(HospitalSubscription)
             .where(HospitalSubscription.tenant_id == tenant_id, HospitalSubscription.status.notin_(("cancelled", "expired")))
@@ -1422,6 +1444,23 @@ class PlatformService:
         )
         if sub is None:
             raise NotFoundException("Active hospital subscription not found.")
+
+        prior_plan_change = await session.scalar(
+            select(PlatformAuditLog).where(
+                PlatformAuditLog.action == "platform.subscription.plan_changed",
+                PlatformAuditLog.target_tenant_id == tenant_id,
+                PlatformAuditLog.after_state["idempotency_key"].as_string() == cleaned_key,
+            )
+        )
+        if prior_plan_change is not None:
+            if (prior_plan_change.after_state or {}).get("request_hash") != req_hash:
+                raise ConflictException(
+                    "Idempotency-Key reused with altered plan change request.",
+                    error_code="IDEMPOTENCY_KEY_CONFLICT",
+                )
+            cur_plan = await session.get(SubscriptionPlan, sub.plan_id)
+            return self._to_subscription_public(sub, cur_plan.code if cur_plan else payload.plan_code)
+
         target_plan = await session.scalar(
             select(SubscriptionPlan).where(SubscriptionPlan.code == payload.plan_code, SubscriptionPlan.is_active.is_(True))
         )
@@ -1462,7 +1501,7 @@ class PlatformService:
                         session,
                         actor=actor,
                         sub=sub,
-                        idempotency_key=f"prorate:{idempotency_key.strip()[:100]}",
+                        idempotency_key=f"prorate:{cleaned_key[:100]}",
                         subtotal_minor=prorated,
                         discount_minor=0,
                         tax_minor=0,
@@ -1473,6 +1512,8 @@ class PlatformService:
             sub.plan_id = target_plan.id
             sub.billing_cycle = cycle
             sub.contracted_price_minor = new_price
+            sub.custom_max_branches = None
+            sub.custom_max_users = None
             sub.pending_plan_id = None
             sub.status = "active"
             sub.version += 1
@@ -1488,7 +1529,7 @@ class PlatformService:
                     "max_users": target_plan.default_max_users,
                     "reason": payload.reason,
                 },
-                idempotency_key=f"limits:{idempotency_key.strip()[:100]}",
+                idempotency_key=f"limits:{cleaned_key[:100]}",
                 correlation_id=actor.correlation_id,
             )
 
@@ -1498,7 +1539,6 @@ class PlatformService:
                 hdir.max_branches = target_plan.default_max_branches
                 hdir.max_users = target_plan.default_max_users
 
-            await self._bump_entitlement_cache_fence(session, tenant_id=tenant_id)
             session.add(
                 build_outbox_record(
                     PlatformOutboxEvent,
@@ -1521,7 +1561,12 @@ class PlatformService:
             resource_type="hospital_subscription",
             resource_id=str(sub.id),
             target_tenant_id=tenant_id,
-            after_state={"plan_code": target_plan.code, "effective_at": payload.effective_at},
+            after_state={
+                "plan_code": target_plan.code,
+                "effective_at": payload.effective_at,
+                "idempotency_key": cleaned_key,
+                "request_hash": req_hash,
+            },
         )
         session.add(
             build_outbox_record(
@@ -1533,6 +1578,9 @@ class PlatformService:
             )
         )
         await session.flush()
+        if payload.effective_at == "immediate":
+            await self._bump_entitlement_cache_fence(session, tenant_id=tenant_id)
+            await session.flush()
         return self._to_subscription_public(sub, target_plan.code)
 
     async def create_invoice(
@@ -1549,13 +1597,6 @@ class PlatformService:
         cleaned_key = idempotency_key.strip()[:128]
         req_hash = _sha256_canonical({"tenant_id": str(tenant_id), **payload.model_dump(mode="json")})
 
-        existing = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.idempotency_key == cleaned_key))
-        if existing is not None:
-            if existing.request_hash != req_hash:
-                raise ConflictException("Idempotency-Key reused with different invoice payload.", error_code="IDEMPOTENCY_KEY_CONFLICT")
-            entries = list((await session.scalars(select(SubscriptionLedgerEntry).where(SubscriptionLedgerEntry.invoice_id == existing.id))).all())
-            return self._to_invoice_public(existing, entries)
-
         sub = await session.scalar(
             select(HospitalSubscription)
             .where(HospitalSubscription.tenant_id == tenant_id, HospitalSubscription.status.notin_(("cancelled", "expired")))
@@ -1563,6 +1604,13 @@ class PlatformService:
         )
         if sub is None:
             raise NotFoundException("Active hospital subscription not found.")
+        # Re-check idempotency AFTER locking subscription row to serialize concurrent duplicates cleanly.
+        existing = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.idempotency_key == cleaned_key))
+        if existing is not None:
+            if existing.request_hash != req_hash:
+                raise ConflictException("Idempotency-Key reused with different invoice payload.", error_code="IDEMPOTENCY_KEY_CONFLICT")
+            entries = list((await session.scalars(select(SubscriptionLedgerEntry).where(SubscriptionLedgerEntry.invoice_id == existing.id))).all())
+            return self._to_invoice_public(existing, entries)
         inv = await self._create_invoice_locked(
             session,
             actor=actor,
@@ -1702,6 +1750,16 @@ class PlatformService:
         inv = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.id == invoice_id).with_for_update())
         assert sub is not None and inv is not None
 
+        # Re-check inside lock so concurrent identical requests return idempotent replay rather than IntegrityError
+        existing_entry = await session.scalar(
+            select(SubscriptionLedgerEntry).where(SubscriptionLedgerEntry.idempotency_key == cleaned_key)
+        )
+        if existing_entry is not None:
+            if existing_entry.request_hash != req_hash:
+                raise ConflictException("Idempotency-Key reused with altered payment payload.", error_code="IDEMPOTENCY_KEY_CONFLICT")
+            entries = list((await session.scalars(select(SubscriptionLedgerEntry).where(SubscriptionLedgerEntry.invoice_id == inv.id))).all())
+            return self._to_invoice_public(inv, entries)
+
         if inv.status in ("void", "paid", "refunded"):
             raise ConflictException(f"Cannot record payment on invoice with status '{inv.status}'.", error_code="INVALID_INVOICE_STATUS")
         if payload.currency_code != inv.currency_code:
@@ -1811,6 +1869,15 @@ class PlatformService:
         inv = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.id == invoice_id).with_for_update())
         assert sub is not None and inv is not None
 
+        existing_entry = await session.scalar(
+            select(SubscriptionLedgerEntry).where(SubscriptionLedgerEntry.idempotency_key == cleaned_key)
+        )
+        if existing_entry is not None:
+            if existing_entry.request_hash != req_hash:
+                raise ConflictException("Idempotency-Key reused with altered refund payload.", error_code="IDEMPOTENCY_KEY_CONFLICT")
+            entries = list((await session.scalars(select(SubscriptionLedgerEntry).where(SubscriptionLedgerEntry.invoice_id == inv.id))).all())
+            return self._to_invoice_public(inv, entries)
+
         if payload.currency_code != inv.currency_code:
             raise ValidationException("Refund currency_code does not match invoice currency.", error_code="CURRENCY_MISMATCH")
 
@@ -1903,6 +1970,15 @@ class PlatformService:
         inv = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.id == invoice_id).with_for_update())
         assert sub is not None and inv is not None
 
+        existing_entry = await session.scalar(
+            select(SubscriptionLedgerEntry).where(SubscriptionLedgerEntry.idempotency_key == cleaned_key)
+        )
+        if existing_entry is not None:
+            if existing_entry.request_hash != req_hash:
+                raise ConflictException("Idempotency-Key conflict on credit adjustment.", error_code="IDEMPOTENCY_KEY_CONFLICT")
+            entries = list((await session.scalars(select(SubscriptionLedgerEntry).where(SubscriptionLedgerEntry.invoice_id == inv.id))).all())
+            return self._to_invoice_public(inv, entries)
+
         if inv.status in ("void", "paid", "refunded"):
             raise ConflictException(f"Cannot apply credit on invoice with status '{inv.status}'.", error_code="INVALID_INVOICE_STATUS")
         if payload.currency_code != inv.currency_code:
@@ -1974,6 +2050,14 @@ class PlatformService:
         inv = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.id == invoice_id).with_for_update())
         if inv is None:
             raise NotFoundException("Invoice not found.")
+        existing = await session.scalar(
+            select(SubscriptionLedgerEntry).where(SubscriptionLedgerEntry.idempotency_key == cleaned_key)
+        )
+        if existing is not None:
+            if existing.request_hash != req_hash:
+                raise ConflictException("Idempotency-Key conflict on void.", error_code="IDEMPOTENCY_KEY_CONFLICT")
+            entries = list((await session.scalars(select(SubscriptionLedgerEntry).where(SubscriptionLedgerEntry.invoice_id == inv.id))).all())
+            return self._to_invoice_public(inv, entries)
         if inv.amount_paid_minor > 0 or inv.status in ("paid", "partially_paid", "void", "refunded"):
             raise ConflictException("Cannot void an invoice that has payments or is already terminal.", error_code="INVOICE_VOID_FORBIDDEN")
 
@@ -2036,14 +2120,6 @@ class PlatformService:
         )
         session.add(flag)
         await session.flush()
-        try:
-            await redis.set(
-                killswitch_key(flag.key),
-                "1" if flag.kill_switch_active else "0",
-                ex=self._settings.PLATFORM_ENTITLEMENT_CACHE_TTL_SECONDS,
-            )
-        except (RedisError, OSError, TimeoutError) as exc:
-            raise ServiceUnavailableException("Failed writing feature kill-switch state.", error_code="ENTITLEMENT_DEPENDENCY_UNAVAILABLE") from exc
         await self._write_audit(
             session,
             actor=actor,
@@ -2052,6 +2128,14 @@ class PlatformService:
             resource_id=flag.key,
             after_state={"kill_switch_active": flag.kill_switch_active, "default_enabled": flag.default_enabled},
         )
+        try:
+            await redis.set(
+                killswitch_key(flag.key),
+                "1" if flag.kill_switch_active else "0",
+                ex=self._settings.PLATFORM_ENTITLEMENT_CACHE_TTL_SECONDS,
+            )
+        except (RedisError, OSError, TimeoutError) as exc:
+            raise ServiceUnavailableException("Failed writing feature kill-switch state.", error_code="ENTITLEMENT_DEPENDENCY_UNAVAILABLE") from exc
         return self._to_flag_public(flag)
 
     async def update_feature_flag(
@@ -2080,27 +2164,9 @@ class PlatformService:
             flag.is_active = payload.is_active
         flag.version += 1
 
-        try:
-            await redis.set(
-                killswitch_key(flag.key),
-                "1" if (flag.kill_switch_active or not flag.is_active) else "0",
-                ex=self._settings.PLATFORM_ENTITLEMENT_CACHE_TTL_SECONDS,
-            )
-        except (RedisError, OSError, TimeoutError) as exc:
-            raise ServiceUnavailableException("Failed updating kill-switch Redis fence.", error_code="ENTITLEMENT_DEPENDENCY_UNAVAILABLE") from exc
-
-        # Bump all active directories' entitlement version so versioned caches miss immediately.
         dirs = list((await session.scalars(select(HospitalDirectory).with_for_update())).all())
         for d in dirs:
             d.entitlement_version += 1
-            try:
-                await redis.set(
-                    entitlement_version_key(d.tenant_id),
-                    f"v:{d.entitlement_version}",
-                    ex=self._settings.PLATFORM_ENTITLEMENT_CACHE_TTL_SECONDS,
-                )
-            except (RedisError, OSError, TimeoutError) as exc:
-                raise ServiceUnavailableException("Failed bumping entitlement cache fence.", error_code="ENTITLEMENT_DEPENDENCY_UNAVAILABLE") from exc
 
         await self._write_audit(
             session,
@@ -2120,6 +2186,20 @@ class PlatformService:
             )
         )
         await session.flush()
+        try:
+            await redis.set(
+                killswitch_key(flag.key),
+                "1" if (flag.kill_switch_active or not flag.is_active) else "0",
+                ex=self._settings.PLATFORM_ENTITLEMENT_CACHE_TTL_SECONDS,
+            )
+            for d in dirs:
+                await redis.set(
+                    entitlement_version_key(d.tenant_id),
+                    f"v:{d.entitlement_version}",
+                    ex=self._settings.PLATFORM_ENTITLEMENT_CACHE_TTL_SECONDS,
+                )
+        except (RedisError, OSError, TimeoutError) as exc:
+            raise ServiceUnavailableException("Failed updating kill-switch/entitlement Redis fence.", error_code="ENTITLEMENT_DEPENDENCY_UNAVAILABLE") from exc
         return self._to_flag_public(flag)
 
     async def set_tenant_feature_override(
@@ -2161,7 +2241,6 @@ class PlatformService:
             ov.expires_at = payload.expires_at
             ov.granted_by = actor.user_id
         await session.flush()
-        await self._bump_entitlement_cache_fence(session, tenant_id=tenant_id)
         await self._write_audit(
             session,
             actor=actor,
@@ -2180,6 +2259,8 @@ class PlatformService:
                 payload={"tenant_id": str(tenant_id), "flag_key": flag.key, "enabled": payload.enabled},
             )
         )
+        await session.flush()
+        await self._bump_entitlement_cache_fence(session, tenant_id=tenant_id)
         return EntitlementItem(feature_key=flag.key, enabled=payload.enabled, quota_limit=payload.quota_override, reason="TENANT_OVERRIDE")
 
     async def evaluate_tenant_entitlements_internal(

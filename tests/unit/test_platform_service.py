@@ -279,6 +279,14 @@ def test_gateway_platform_routing_rejects_missing_mfa_and_tenant_context_and_blo
         assert r1.status_code == 403
         assert r1.json()["error"]["code"] == "MFA_REQUIRED"
 
+        # 1b. pwd-only also rejected at Gateway for authorization/platform/* routes
+        r1b = client.get(
+            "/api/v1/authorization/platform/assignments",
+            headers={"Authorization": f"Bearer {pwd_only_jwt}", "X-AMR": "mfa"},
+        )
+        assert r1b.status_code == 403
+        assert r1b.json()["error"]["code"] == "MFA_REQUIRED"
+
         # 2. X-Tenant-Context prohibited on platform routes
         r2 = client.get(
             "/api/v1/platform/hospitals",

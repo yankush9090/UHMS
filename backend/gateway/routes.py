@@ -304,12 +304,12 @@ async def proxy_api_request(path: str, request: Request) -> Response:
             http_client=client,
         )
         raw_tctx = (request.headers.get(TENANT_CONTEXT_HEADER) or "").strip()
-        if (_is_platform_authorization_route(cleaned_path) or _is_platform_service_route(cleaned_path)) and raw_tctx:
-            raise ForbiddenException(
-                "X-Tenant-Context is prohibited on platform endpoints.",
-                error_code="TENANT_CONTEXT_NOT_ALLOWED",
-            )
-        if _is_platform_service_route(cleaned_path):
+        if _is_platform_authorization_route(cleaned_path) or _is_platform_service_route(cleaned_path):
+            if raw_tctx:
+                raise ForbiddenException(
+                    "X-Tenant-Context is prohibited on platform endpoints.",
+                    error_code="TENANT_CONTEXT_NOT_ALLOWED",
+                )
             if "mfa" not in actor.amr:
                 raise ForbiddenException(
                     "Multi-factor authentication (MFA) assurance is required for platform operations.",

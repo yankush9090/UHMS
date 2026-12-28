@@ -3342,6 +3342,9 @@ class AuthorizationService:
             )
 
         super_role_id = role_uuid("platform_super_admin")
+        # Serialize concurrent super-admin revocations across requests to prevent two simultaneous
+        # revocations of the last two active super admins from both passing the count check.
+        await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('uhms_authz_super_admin_guard'))"))
         user_assignments = list(
             (
                 await session.execute(
