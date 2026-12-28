@@ -1740,14 +1740,16 @@ class PlatformService:
             entries = list((await session.scalars(select(SubscriptionLedgerEntry).where(SubscriptionLedgerEntry.invoice_id == inv.id))).all())
             return self._to_invoice_public(inv, entries)
 
-        # Deterministic lock ordering: HospitalSubscription -> SubscriptionInvoice
+        # Deterministic lock ordering: HospitalSubscription -> SubscriptionInvoice.
+        # `populate_existing` is required: `inv_peek` already put the invoice in the identity map, and a plain locked
+        # SELECT would return that stale instance (e.g. `amount_paid_minor` from before a concurrent payment committed).
         inv_peek = await session.get(SubscriptionInvoice, invoice_id)
         if inv_peek is None:
             raise NotFoundException("Invoice not found.")
         sub = await session.scalar(
             select(HospitalSubscription).where(HospitalSubscription.id == inv_peek.subscription_id).with_for_update()
         )
-        inv = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.id == invoice_id).with_for_update())
+        inv = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.id == invoice_id).with_for_update().execution_options(populate_existing=True))
         assert sub is not None and inv is not None
 
         # Re-check inside lock so concurrent identical requests return idempotent replay rather than IntegrityError
@@ -1866,7 +1868,7 @@ class PlatformService:
         sub = await session.scalar(
             select(HospitalSubscription).where(HospitalSubscription.id == inv_peek.subscription_id).with_for_update()
         )
-        inv = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.id == invoice_id).with_for_update())
+        inv = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.id == invoice_id).with_for_update().execution_options(populate_existing=True))
         assert sub is not None and inv is not None
 
         existing_entry = await session.scalar(
@@ -1967,7 +1969,7 @@ class PlatformService:
         sub = await session.scalar(
             select(HospitalSubscription).where(HospitalSubscription.id == inv_peek.subscription_id).with_for_update()
         )
-        inv = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.id == invoice_id).with_for_update())
+        inv = await session.scalar(select(SubscriptionInvoice).where(SubscriptionInvoice.id == invoice_id).with_for_update().execution_options(populate_existing=True))
         assert sub is not None and inv is not None
 
         existing_entry = await session.scalar(
