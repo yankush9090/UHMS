@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
 from common.logging import get_logger
+from common.metrics import record_outbox_batch
 from common.rabbitmq import RabbitMQManager
 from shared.events import (
     MAX_RETRY_ATTEMPTS,
@@ -182,4 +183,6 @@ async def relay_outbox_batch(
                 )
 
     await session.flush()
-    return {"published": published_count, "retried": retried_count, "failed": failed_count}
+    result = {"published": published_count, "retried": retried_count, "failed": failed_count}
+    record_outbox_batch(source_service, result)
+    return result

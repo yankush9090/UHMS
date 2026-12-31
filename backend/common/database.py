@@ -80,6 +80,7 @@ class DatabaseManager:
             "echo": self._settings.DB_ECHO,
             "pool_pre_ping": True,
         }
+        ssl_context = self._settings.postgres_ssl_context()
         if uri.startswith("postgresql+asyncpg"):
             engine_kwargs.update(
                 {
@@ -93,6 +94,8 @@ class DatabaseManager:
                 }
             )
 
+        if ssl_context is not None and uri.startswith("postgresql+asyncpg"):
+            engine_kwargs["connect_args"]["ssl"] = ssl_context
         self._engine = create_async_engine(uri, **engine_kwargs)
         self._session_factory = async_sessionmaker(
             bind=self._engine,

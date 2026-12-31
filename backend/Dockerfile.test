@@ -1,0 +1,21 @@
+# Image used ONLY by docker-compose.test.yml: backend code + dev/test dependencies + the test suite.
+# Not used for runtime services (see backend/Dockerfile). Build context is the repository root.
+FROM python:3.12.16-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/workspace/backend
+
+WORKDIR /workspace
+
+COPY backend/requirements.txt backend/requirements-dev.txt backend/constraints-dev.txt backend/
+RUN pip install --no-cache-dir -r backend/requirements-dev.txt -c backend/constraints-dev.txt
+
+COPY backend/ backend/
+COPY tests/ tests/
+COPY pyproject.toml ./
+COPY docker-compose.yml docker-compose.prod.yml docker-compose.prod.infra.yml docker-compose.test.yml docker-compose.monitoring.yml ./
+# Prometheus/Grafana configuration is validated by tests/unit/test_monitoring_config.py
+COPY deploy/monitoring deploy/monitoring
+
+CMD ["pytest", "-v", "-rs", "tests"]

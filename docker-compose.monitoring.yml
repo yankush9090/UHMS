@@ -1,0 +1,98 @@
+# ------------------------------------------------------------------------------
+# UHMS local monitoring stack: Prometheus + Grafana (optional, separate from the application stack).
+#
+#   1. In backend/.env set  METRICS_ENABLED=true  and  METRICS_BEARER_TOKEN=<24+ random characters>
+#      (python -c "import secrets; print(secrets.token_urlsafe(32))"), then recreate the services so they pick it up.
+#   2. Put GRAFANA_ADMIN_PASSWORD in the ROOT .env (required; no default is shipped).
+#   3. docker compose --env-file .env --env-file backend/.env -f docker-compose.monitoring.yml up -d
+#
+# Security defaults: both UIs are published on 127.0.0.1 only; nothing is exposed through the gateway or the
+# frontend; /metrics on the services needs the bearer token; Grafana has anonymous access and sign-up disabled;
+# containers drop all capabilities, run unprivileged with no-new-privileges, and have memory limits.
+# This is a LOCAL/small-environment stack. Production wiring: docs/operations/observability.md.
+# ------------------------------------------------------------------------------
+name: uhms-monitoring
+
+x-hardened: &hardened
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  prometheus:
+    <<: *hardened
+    image: prom/prometheus:v3.5.0
+    container_name: uhms-prometheus
+    user: "65534:65534"
+    # The token is read from the environment at start-up and written to a private file in the container's tmpfs;
+    # it is never baked into an image or committed config.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        umask 077
+        printf '%s' "$$METRICS_BEARER_TOKEN" > /tmp/metrics_token
+        exec /bin/prometheus \
+          --config.file=/etc/prometheus/prometheus.yml \
+          --storage.tsdb.path=/prometheus \
+          --storage.tsdb.retention.time=15d
+    environment:
+      METRICS_BEARER_TOKEN: "${METRICS_BEARER_TOKEN:?METRICS_BEARER_TOKEN must be set in backend/.env (run with --env-file .env --env-file backend/.env)}"
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./deploy/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - uhms_prometheus_data:/prometheus
+    tmpfs:
+      - /tmp:size=1m,mode=1777,uid=65534,gid=65534
+    read_only: true
+    mem_limit: 512m
+    networks: [uhms-network]
+    healthcheck:
+      test: ["CMD", "/bin/wget", "-q", "--spider", "http://localhost:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  grafana:
+    <<: *hardened
+    image: grafana/grafana-oss:12.0.2
+    container_name: uhms-grafana
+    user: "472:0"
+    environment:
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set in the root .env}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_SECURITY_COOKIE_SAMESITE: "strict"
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - ./deploy/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - uhms_grafana_data:/var/lib/grafana
+    mem_limit: 384m
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks: [uhms-network]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  uhms_prometheus_data:
+  uhms_grafana_data:
+
+# Joins the application stack's network (created by docker-compose.yml, project "uhms") so the scrape targets
+# resolve by service name. Override with UHMS_NETWORK for a differently named project.
+networks:
+  uhms-network:
+    external: true
+    name: "${UHMS_NETWORK:-uhms_uhms-network}"

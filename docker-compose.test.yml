@@ -1,0 +1,103 @@
+# Isolated integration-test stack for UHMS.
+#
+# Own PostgreSQL, Redis and RabbitMQ (no published ports, no persistent volumes) so integration tests can never
+# touch, or race with, the development stack and its live background workers. Run it with:
+#   scripts/test-integration.sh        (Linux/macOS/CI)
+#   scripts/test-integration.ps1       (Windows PowerShell)
+# or directly:
+#   docker compose -f docker-compose.test.yml run --rm --build test-runner
+#   docker compose -f docker-compose.test.yml down -v --remove-orphans
+#
+# Credentials come from `.env.test.example` (dummy values); a git-ignored `.env.test` may override them.
+name: uhms-test
+
+x-test-env: &test-env
+  - path: .env.test.example
+    required: true
+  - path: .env.test
+    required: false
+
+x-test-build: &test-build
+  context: .
+  dockerfile: backend/Dockerfile.test
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    env_file: *test-env
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ./database/scripts/init_schemas.sql:/docker-entrypoint-initdb.d/01-init-schemas.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    env_file: *test-env
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\""]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    env_file: *test-env
+    # Run as the broker's own user so every process that touches /var/lib/rabbitmq (entrypoint,
+    # healthcheck exec, server) shares one uid. Otherwise a root-run process can create a
+    # root-owned 0400 .erlang.cookie and the broker fails to boot with `eacces`.
+    # The image's anonymous volume is removed by `down -v`.
+    user: "100:101"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 40s
+
+  # `tests/integration/test_gateway_live.py` forwards through an in-process gateway to a real base service.
+  base-service:
+    image: uhms-test-runner:local
+    build: *test-build
+    env_file: *test-env
+    environment:
+      SERVICE_NAME: base
+      POSTGRES_SCHEMA: base
+      PORT: "8000"
+    command:
+      - sh
+      - -c
+      - alembic -c /workspace/backend/services/base/alembic.ini upgrade head && POSTGRES_USER=svc_base POSTGRES_PASSWORD="$$BASE_DB_PASSWORD" exec uvicorn services.base.main:app --host 0.0.0.0 --port 8000
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  test-runner:
+    image: uhms-test-runner:local
+    build: *test-build
+    env_file: *test-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      base-service:
+        condition: service_healthy

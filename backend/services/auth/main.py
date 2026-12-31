@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from common.app import create_service_app
 from common.database import DatabaseManager
 from common.logging import get_logger
-from common.outbox import relay_outbox_batch
+from common.workers import run_outbox_relay_loop
 from common.rabbitmq import RabbitMQManager
 from common.redis import RedisManager
 from common.security import load_ed25519_public_key
@@ -30,24 +30,15 @@ async def _outbox_relay_loop(
     poll_interval_seconds: float = 2.0,
 ) -> None:
     """Periodically publish pending `auth.outbox_events` rows to RabbitMQ."""
-    while True:
-        try:
-            if rabbitmq_manager.enabled:
-                async with db_manager.session() as session:
-                    await relay_outbox_batch(
-                        session,
-                        AuthOutboxEvent,
-                        rabbitmq_manager,
-                        source_service="auth",
-                    )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "Auth outbox relay iteration failed",
-                extra={"error_type": type(exc).__name__},
-            )
-        await asyncio.sleep(poll_interval_seconds)
+    await run_outbox_relay_loop(
+        db_manager,
+        rabbitmq_manager,
+        AuthOutboxEvent,
+        source_service="auth",
+        label="Auth",
+        logger=logger,
+        poll_interval_seconds=poll_interval_seconds,
+    )
 
 
 def create_auth_app(

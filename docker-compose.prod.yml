@@ -1,0 +1,460 @@
+# ==============================================================================
+# UHMS production stack (standalone file - NOT an override of docker-compose.yml).
+#
+#   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
+#   + bundled local infra:  add  -f docker-compose.prod.infra.yml  (plaintext; hard-waits for the datastores)
+#
+# * Secrets are Docker secrets (files under $UHMS_SECRETS_PATH, see deploy/secrets/README.md), mounted at
+#   /run/secrets and read through pydantic `secrets_dir` (UHMS_SECRETS_DIR). No secret is ever placed in
+#   `environment:` (an env var - even an empty one - would override the secret file).
+# * Each container is mounted ONLY the secrets it needs; the gateway holds no database or broker credentials.
+# * PostgreSQL / Redis / RabbitMQ are reached through POSTGRES_HOST/PORT, REDIS_HOST/PORT, RABBITMQ_HOST/PORT.
+#   Point them at managed/external services (TLS, see deploy/tls/README.md), or add docker-compose.prod.infra.yml.
+# * No source bind mounts, no development defaults, no placeholder credentials. Missing mandatory settings or
+#   secrets fail the start-up (compose `:?` checks + the services' own production validators).
+# ==============================================================================
+name: uhms-prod
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-hardened: &hardened
+  restart: unless-stopped
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: *logging
+  networks: [uhms-prod]
+  volumes:
+    # Public CA certificates for verified TLS to external datastores (read-only; contains no private keys).
+    - {type: bind, source: "${UHMS_TLS_PATH:-./deploy/tls}", target: /run/tls, read_only: true}
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001,mode=0700
+
+x-backend-image: &backend-image
+  image: uhms-backend:prod
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+    target: runtime
+
+x-healthcheck-http: &healthcheck-http
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=3)"]
+  interval: 15s
+  timeout: 10s
+  retries: 8
+  start_period: 90s   # Python start-up can take over a minute on a CPU-starved host; failures inside it don't count
+
+# ---- non-secret configuration shared by backend processes -------------------------------------------------------
+x-env-common: &env-common
+  APP_ENV: production
+  DEBUG: "false"
+  UHMS_SECRETS_DIR: /run/secrets
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LOG_FORMAT: json
+  CORS_ORIGINS: ${PUBLIC_ORIGIN:?PUBLIC_ORIGIN must be set (public https origin of the frontend)}
+  # Verified TLS to external datastores is REQUIRED by default (fail closed at start-up). Set to "false" only for the
+  # bundled, unencrypted docker-compose.prod.infra.yml (local/test use). See deploy/tls/README.md.
+  DATASTORE_TLS_REQUIRED: ${DATASTORE_TLS_REQUIRED:-true}
+
+x-env-postgres: &env-postgres
+  POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
+  POSTGRES_TLS_ENABLED: ${POSTGRES_TLS_ENABLED:-${DATASTORE_TLS_REQUIRED:-true}}
+  POSTGRES_TLS_CA_FILE: ${POSTGRES_TLS_CA_FILE:-}
+
+x-env-redis: &env-redis
+  REDIS_ENABLED: "true"
+  REDIS_HOST: ${REDIS_HOST:-redis}
+  REDIS_PORT: ${REDIS_PORT:-6379}
+  REDIS_TLS_ENABLED: ${REDIS_TLS_ENABLED:-${DATASTORE_TLS_REQUIRED:-true}}
+  REDIS_TLS_CA_FILE: ${REDIS_TLS_CA_FILE:-}
+
+x-env-rabbitmq: &env-rabbitmq
+  RABBITMQ_ENABLED: "true"
+  RABBITMQ_HOST: ${RABBITMQ_HOST:-rabbitmq}
+  RABBITMQ_PORT: ${RABBITMQ_PORT:-5672}
+  RABBITMQ_USER: ${RABBITMQ_USER:?RABBITMQ_USER must be set}
+  RABBITMQ_VHOST: ${RABBITMQ_VHOST:-/}
+  RABBITMQ_TLS_ENABLED: ${RABBITMQ_TLS_ENABLED:-${DATASTORE_TLS_REQUIRED:-true}}
+  RABBITMQ_TLS_CA_FILE: ${RABBITMQ_TLS_CA_FILE:-}
+
+# Migration containers: no Redis/RabbitMQ, and PROCESS_ROLE=migrate (cannot serve; needs no runtime keys).
+x-env-migrate: &env-migrate
+  PROCESS_ROLE: migrate
+  REDIS_ENABLED: "false"
+  RABBITMQ_ENABLED: "false"
+
+# ---- secrets reused by several services (each service lists only what it needs) ---------------------------------
+x-secret-redis: &secret-redis {source: redis_password, target: REDIS_PASSWORD}
+x-secret-rabbitmq: &secret-rabbitmq {source: rabbitmq_password, target: RABBITMQ_PASSWORD}
+x-secret-public-keys: &secret-public-keys {source: service_public_keys_json, target: SERVICE_PUBLIC_KEYS_JSON}
+x-secret-admin-db: &secret-admin-db {source: postgres_admin_password, target: POSTGRES_PASSWORD}
+
+
+services:
+  # ============================================================================
+  # Backend services
+  # ============================================================================
+  # alters shared catalog objects (e.g. `REVOKE ALL ON SCHEMA public`), and concurrent runs fail with
+  # PostgreSQL "tuple concurrently updated". A failed migration blocks every later migration and service.
+  base-migrate:
+    <<: [*hardened, *backend-image]
+    restart: "no"
+    environment:
+      <<: [*env-common, *env-postgres, *env-migrate]
+      SERVICE_NAME: base
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_SCHEMA: base
+      BASE_DB_ROLE: ${BASE_DB_USER:-svc_base}
+    secrets:
+      - *secret-admin-db
+      - {source: base_db_password, target: BASE_DB_PASSWORD}
+    command: ["alembic", "-c", "/app/services/base/alembic.ini", "upgrade", "head"]
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 256M}
+
+  base-service:
+    <<: [*hardened, *backend-image]
+    # Serves as the dedicated least-privilege role `svc_base` (login + USAGE on schema `base` only). The schema and
+    # the role are created by `base-migrate` with the administrator login, which this container never receives.
+    environment:
+      <<: [*env-common, *env-postgres, *env-redis, *env-rabbitmq]
+      SERVICE_NAME: base
+      POSTGRES_USER: ${BASE_DB_USER:-svc_base}
+      BASE_DB_ROLE: ${BASE_DB_USER:-svc_base}
+      POSTGRES_SCHEMA: base
+    secrets:
+      - {source: base_db_password, target: POSTGRES_PASSWORD}
+      - *secret-redis
+      - *secret-rabbitmq
+    command: ["uvicorn", "services.base.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck: *healthcheck-http
+    depends_on:
+      base-migrate: {condition: service_completed_successfully}
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 384M}
+
+  auth-migrate:
+    <<: [*hardened, *backend-image]
+    restart: "no"
+    environment:
+      <<: [*env-common, *env-postgres, *env-migrate]
+      SERVICE_NAME: auth
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_SCHEMA: auth
+    secrets:
+      - *secret-admin-db
+      - {source: auth_db_password, target: AUTH_DB_PASSWORD}
+    command: ["alembic", "-c", "/app/services/auth/alembic.ini", "upgrade", "head"]
+    depends_on:
+      base-migrate: {condition: service_completed_successfully}
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 256M}
+
+  auth-service:
+    <<: [*hardened, *backend-image]
+    environment:
+      <<: [*env-common, *env-postgres, *env-redis, *env-rabbitmq]
+      SERVICE_NAME: auth
+      POSTGRES_USER: ${AUTH_DB_USER:-svc_auth}
+      POSTGRES_SCHEMA: auth
+      AUTH_JWT_ISSUER: ${AUTH_JWT_ISSUER:-uhms-auth}
+      AUTH_JWT_AUDIENCE: ${AUTH_JWT_AUDIENCE:-uhms-api}
+      AUTH_JWT_KEY_ID: ${AUTH_JWT_KEY_ID:-auth-jwt-v1}
+      AUTH_PASSWORD_RESET_BASE_URL: ${PUBLIC_ORIGIN}/auth/reset-password
+    secrets:
+      - {source: auth_db_password, target: POSTGRES_PASSWORD}
+      - {source: auth_jwt_private_key_pem, target: AUTH_JWT_PRIVATE_KEY_PEM}
+      - {source: auth_outbox_encryption_key, target: AUTH_OUTBOX_ENCRYPTION_KEY}
+      - {source: auth_mfa_encryption_key, target: AUTH_MFA_ENCRYPTION_KEY}
+      - *secret-public-keys
+      - *secret-redis
+      - *secret-rabbitmq
+    command: ["uvicorn", "services.auth.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck: *healthcheck-http
+    depends_on:
+      auth-migrate: {condition: service_completed_successfully}
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512M}
+
+  tenant-migrate:
+    <<: [*hardened, *backend-image]
+    restart: "no"
+    environment:
+      <<: [*env-common, *env-postgres, *env-migrate]
+      SERVICE_NAME: tenant
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_SCHEMA: tenant
+      TENANT_RUNTIME_DB_USER: ${TENANT_RUNTIME_DB_USER:-svc_tenant_runtime}
+      TENANT_INTERNAL_DB_USER: ${TENANT_INTERNAL_DB_USER:-svc_tenant_internal}
+    # TENANT_DB_PASSWORD (legacy role `svc_tenant`, migration 0001) is intentionally NOT provided: the legacy
+    # role is then created without a password and cannot log in over the network.
+    secrets:
+      - *secret-admin-db
+      - {source: tenant_runtime_db_password, target: TENANT_RUNTIME_DB_PASSWORD}
+      - {source: tenant_internal_db_password, target: TENANT_INTERNAL_DB_PASSWORD}
+    command: ["alembic", "-c", "/app/services/tenant/alembic.ini", "upgrade", "head"]
+    # Migrations run ONE AT A TIME (base -> auth -> tenant -> authorization -> platform): each one creates roles and
+    # alters shared catalog objects (e.g. `REVOKE ALL ON SCHEMA public`), and concurrent runs fail with
+    # PostgreSQL "tuple concurrently updated".
+    depends_on:
+      auth-migrate: {condition: service_completed_successfully}
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 256M}
+
+  tenant-service:
+    <<: [*hardened, *backend-image]
+    environment:
+      <<: [*env-common, *env-postgres, *env-redis, *env-rabbitmq]
+      SERVICE_NAME: tenant
+      POSTGRES_USER: ${TENANT_RUNTIME_DB_USER:-svc_tenant_runtime}
+      POSTGRES_SCHEMA: tenant
+      TENANT_RUNTIME_DB_USER: ${TENANT_RUNTIME_DB_USER:-svc_tenant_runtime}
+      TENANT_INTERNAL_DB_USER: ${TENANT_INTERNAL_DB_USER:-svc_tenant_internal}
+      AUTH_SERVICE_URL: http://auth-service:8000
+      AUTHORIZATION_SERVICE_URL: http://authorization-service:8000
+      SERVICE_KEY_ID: svc-tenant-v1
+      TENANT_JWT_KEY_ID: ${TENANT_JWT_KEY_ID:-tenant-jwt-v1}
+      AUTHZ_ENFORCEMENT_MODE: ${AUTHZ_ENFORCEMENT_MODE:-bootstrap_only}
+      AUTHZ_QUERY_ROLLOUT_STATE: "true"
+    secrets:
+      - {source: tenant_runtime_db_password, target: POSTGRES_PASSWORD}
+      - {source: tenant_runtime_db_password, target: TENANT_RUNTIME_DB_PASSWORD}
+      - {source: tenant_internal_db_password, target: TENANT_INTERNAL_DB_PASSWORD}
+      - {source: tenant_jwt_private_key_pem, target: TENANT_JWT_PRIVATE_KEY_PEM}
+      - {source: tenant_service_private_key_pem, target: SERVICE_PRIVATE_KEY_PEM}
+      - *secret-public-keys
+      - *secret-redis
+      - *secret-rabbitmq
+    command: ["uvicorn", "services.tenant.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck: *healthcheck-http
+    depends_on:
+      tenant-migrate: {condition: service_completed_successfully}
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512M}
+
+  authorization-migrate:
+    <<: [*hardened, *backend-image]
+    restart: "no"
+    environment:
+      <<: [*env-common, *env-postgres, *env-migrate]
+      SERVICE_NAME: authorization
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_SCHEMA: authorization
+      AUTHZ_RUNTIME_DB_USER: ${AUTHZ_RUNTIME_DB_USER:-svc_authz_runtime}
+      AUTHZ_INTERNAL_DB_USER: ${AUTHZ_INTERNAL_DB_USER:-svc_authz_internal}
+      AUTHZ_PLATFORM_DB_USER: ${AUTHZ_PLATFORM_DB_USER:-svc_authz_platform}
+    secrets:
+      - *secret-admin-db
+      - {source: authz_runtime_db_password, target: AUTHZ_RUNTIME_DB_PASSWORD}
+      - {source: authz_internal_db_password, target: AUTHZ_INTERNAL_DB_PASSWORD}
+      - {source: authz_platform_db_password, target: AUTHZ_PLATFORM_DB_PASSWORD}
+    command: ["alembic", "-c", "/app/services/authorization/alembic.ini", "upgrade", "head"]
+    depends_on:   # serialized after tenant-migrate (see note there)
+      tenant-migrate: {condition: service_completed_successfully}
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 256M}
+
+  authorization-service:
+    <<: [*hardened, *backend-image]
+    environment:
+      <<: [*env-common, *env-postgres, *env-redis, *env-rabbitmq]
+      SERVICE_NAME: authorization
+      POSTGRES_USER: ${AUTHZ_RUNTIME_DB_USER:-svc_authz_runtime}
+      POSTGRES_SCHEMA: authorization
+      AUTHZ_RUNTIME_DB_USER: ${AUTHZ_RUNTIME_DB_USER:-svc_authz_runtime}
+      AUTHZ_INTERNAL_DB_USER: ${AUTHZ_INTERNAL_DB_USER:-svc_authz_internal}
+      AUTHZ_PLATFORM_DB_USER: ${AUTHZ_PLATFORM_DB_USER:-svc_authz_platform}
+      TENANT_SERVICE_URL: http://tenant-service:8000
+      SERVICE_KEY_ID: svc-authorization-v1
+    secrets:
+      - {source: authz_runtime_db_password, target: POSTGRES_PASSWORD}
+      - {source: authz_runtime_db_password, target: AUTHZ_RUNTIME_DB_PASSWORD}
+      - {source: authz_internal_db_password, target: AUTHZ_INTERNAL_DB_PASSWORD}
+      - {source: authz_platform_db_password, target: AUTHZ_PLATFORM_DB_PASSWORD}
+      - {source: authz_service_private_key_pem, target: SERVICE_PRIVATE_KEY_PEM}
+      - *secret-public-keys
+      - *secret-redis
+      - *secret-rabbitmq
+    command: ["uvicorn", "services.authorization.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck: *healthcheck-http
+    depends_on:
+      authorization-migrate: {condition: service_completed_successfully}
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512M}
+
+  platform-migrate:
+    <<: [*hardened, *backend-image]
+    restart: "no"
+    environment:
+      <<: [*env-common, *env-postgres, *env-migrate]
+      SERVICE_NAME: platform
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_SCHEMA: platform
+      PLATFORM_RUNTIME_DB_USER: ${PLATFORM_RUNTIME_DB_USER:-svc_platform_runtime}
+      PLATFORM_INTERNAL_DB_USER: ${PLATFORM_INTERNAL_DB_USER:-svc_platform_internal}
+    secrets:
+      - *secret-admin-db
+      - {source: platform_runtime_db_password, target: PLATFORM_RUNTIME_DB_PASSWORD}
+      - {source: platform_internal_db_password, target: PLATFORM_INTERNAL_DB_PASSWORD}
+    command: ["alembic", "-c", "/app/services/platform/alembic.ini", "upgrade", "head"]
+    depends_on:   # serialized after authorization-migrate (see note on tenant-migrate)
+      authorization-migrate: {condition: service_completed_successfully}
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 256M}
+
+  platform-service:
+    <<: [*hardened, *backend-image]
+    environment:
+      <<: [*env-common, *env-postgres, *env-redis, *env-rabbitmq]
+      SERVICE_NAME: platform
+      POSTGRES_USER: ${PLATFORM_RUNTIME_DB_USER:-svc_platform_runtime}
+      POSTGRES_SCHEMA: platform
+      PLATFORM_RUNTIME_DB_USER: ${PLATFORM_RUNTIME_DB_USER:-svc_platform_runtime}
+      PLATFORM_INTERNAL_DB_USER: ${PLATFORM_INTERNAL_DB_USER:-svc_platform_internal}
+      AUTH_SERVICE_URL: http://auth-service:8000
+      TENANT_SERVICE_URL: http://tenant-service:8000
+      AUTHORIZATION_SERVICE_URL: http://authorization-service:8000
+      SERVICE_KEY_ID: svc-platform-v1
+    secrets:
+      - {source: platform_runtime_db_password, target: POSTGRES_PASSWORD}
+      - {source: platform_runtime_db_password, target: PLATFORM_RUNTIME_DB_PASSWORD}
+      - {source: platform_internal_db_password, target: PLATFORM_INTERNAL_DB_PASSWORD}
+      - {source: platform_service_private_key_pem, target: SERVICE_PRIVATE_KEY_PEM}
+      - *secret-public-keys
+      - *secret-redis
+      - *secret-rabbitmq
+    command: ["uvicorn", "services.platform.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck: *healthcheck-http
+    depends_on:
+      platform-migrate: {condition: service_completed_successfully}
+      auth-service: {condition: service_healthy}
+      tenant-service: {condition: service_healthy}
+      authorization-service: {condition: service_healthy}
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512M}
+
+  gateway:
+    <<: [*hardened, *backend-image]
+    # No database and no RabbitMQ credentials; only its own signing key and the Redis password.
+    environment:
+      <<: [*env-common, *env-redis]
+      SERVICE_NAME: gateway
+      RABBITMQ_ENABLED: "false"
+      BASE_SERVICE_URL: http://base-service:8000
+      AUTH_SERVICE_URL: http://auth-service:8000
+      TENANT_SERVICE_URL: http://tenant-service:8000
+      AUTHORIZATION_SERVICE_URL: http://authorization-service:8000
+      PLATFORM_SERVICE_URL: http://platform-service:8000
+      AUTH_JWT_ISSUER: ${AUTH_JWT_ISSUER:-uhms-auth}
+      AUTH_JWT_AUDIENCE: ${AUTH_JWT_AUDIENCE:-uhms-api}
+    secrets:
+      - {source: gateway_service_private_key_pem, target: GATEWAY_SERVICE_PRIVATE_KEY_PEM}
+      - *secret-redis
+    # Behind the frontend nginx every request arrives from one address. Trust X-Forwarded-For ONLY from the
+    # frontend container's fixed address so per-client rate limiting keeps working (uvicorn flag, no code change).
+    command:
+      - uvicorn
+      - gateway.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - ${FRONTEND_IP:-172.28.40.250}
+    ports:
+      - "${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_PORT:-8000}:8000"
+    healthcheck: *healthcheck-http
+    depends_on:
+      base-service: {condition: service_healthy}
+      auth-service: {condition: service_healthy}
+      tenant-service: {condition: service_healthy}
+      authorization-service: {condition: service_healthy}
+      platform-service: {condition: service_healthy}
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 384M}
+
+  # ============================================================================
+  # Frontend: non-root nginx serving the static bundle and proxying /api to the gateway
+  # ============================================================================
+  frontend:
+    image: uhms-frontend:prod
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: prod
+      args:
+        VITE_APP_ENV: production
+        # Public origin the browser uses to reach THIS nginx (same origin => /api/... hits the proxy below).
+        VITE_API_BASE_URL: ${PUBLIC_ORIGIN:?PUBLIC_ORIGIN must be set (public https origin of the frontend)}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    networks:
+      uhms-prod:
+        ipv4_address: ${FRONTEND_IP:-172.28.40.250}
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,uid=101,gid=101,mode=0700
+    ports:
+      - "${FRONTEND_PORT:-8080}:8080"
+    depends_on:
+      gateway: {condition: service_healthy}
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 128M}
+
+networks:
+  uhms-prod:
+    driver: bridge
+    ipam:
+      config:
+        # Dynamic container addresses come from the lower half only, so the frontend's fixed address
+        # (FRONTEND_IP, in the upper half) can never collide with an automatically assigned one.
+        - subnet: ${UHMS_SUBNET:-172.28.40.0/24}
+          ip_range: ${UHMS_IP_RANGE:-172.28.40.0/25}
+
+
+# File-based secrets. Create the files as described in deploy/secrets/README.md; they are never committed.
+secrets:
+  postgres_admin_password:        {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/postgres_admin_password"}
+  redis_password:                 {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/redis_password"}
+  rabbitmq_password:              {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/rabbitmq_password"}
+  service_public_keys_json:       {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/service_public_keys_json"}
+  base_db_password:               {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/base_db_password"}
+  auth_db_password:               {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/auth_db_password"}
+  auth_jwt_private_key_pem:       {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/auth_jwt_private_key_pem"}
+  auth_outbox_encryption_key:     {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/auth_outbox_encryption_key"}
+  auth_mfa_encryption_key:        {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/auth_mfa_encryption_key"}
+  tenant_runtime_db_password:     {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/tenant_runtime_db_password"}
+  tenant_internal_db_password:    {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/tenant_internal_db_password"}
+  tenant_jwt_private_key_pem:     {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/tenant_jwt_private_key_pem"}
+  tenant_service_private_key_pem: {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/tenant_service_private_key_pem"}
+  authz_runtime_db_password:      {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/authz_runtime_db_password"}
+  authz_internal_db_password:     {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/authz_internal_db_password"}
+  authz_platform_db_password:     {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/authz_platform_db_password"}
+  authz_service_private_key_pem:  {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/authz_service_private_key_pem"}
+  platform_runtime_db_password:   {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/platform_runtime_db_password"}
+  platform_internal_db_password:  {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/platform_internal_db_password"}
+  platform_service_private_key_pem: {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/platform_service_private_key_pem"}
+  gateway_service_private_key_pem: {file: "${UHMS_SECRETS_PATH:-./deploy/secrets}/gateway_service_private_key_pem"}

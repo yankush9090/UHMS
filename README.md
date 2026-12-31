@@ -1,55 +1,63 @@
-# UHMS — Universal Hospital Management System (BASE Foundation)
+# UHMS — Universal Hospital Management System
 
-Enterprise multi-hospital, multi-branch SaaS backend foundation built with **FastAPI**, **SQLAlchemy 2.0**, **PostgreSQL**, **Alembic**, **Pydantic v2**, **Redis**, **RabbitMQ**, and **Docker Compose**.
+Enterprise multi-hospital, multi-branch SaaS platform: a **FastAPI** microservice backend (PostgreSQL with one
+schema per service, Redis, RabbitMQ) behind a stateless API gateway, and a **React + TypeScript** frontend.
 
-> **Scope Notice:** This `base` branch provides ONLY the shared technical foundation (configuration, logging, error handling, health probes, database/Redis/RabbitMQ plumbing, gateway skeleton, Docker Compose, tests, and architecture standards). Business modules (`auth`, `tenant`, `patient`, `appointment`, `billing`, `pharmacy`, `notification`, `ai`) are implemented in their own dedicated branches.
+## What is implemented
 
-## Repository Structure
+| Component | Role |
+|---|---|
+| `gateway` | Stateless edge: JWT verification, rate limiting, route allow-list, signed internal assertions |
+| `base` | Foundation/verification service (owns the `base` schema, no business tables) |
+| `auth` | Identity, sessions, Argon2id passwords, EdDSA tokens + JWKS, TOTP MFA |
+| `tenant` | Hospitals, branches, memberships, tenant-context tokens |
+| `authorization` | Policy decision point (RBAC + ABAC, SoD, break-glass, decision log) |
+| `platform` | Super-admin control plane (plans, entitlements, onboarding, audit ledger) |
+| `frontend` | React SPA, served by nginx in production |
+
+Clinical/business modules (patient, appointment, billing, pharmacy, notification, AI) are **not implemented yet**;
+their schema names are only reserved. See [system architecture](docs/architecture/overview.md).
+
+## Repository layout
 
 ```text
-UHMS/
-├── frontend/                   # Preserved space for the frontend application
-├── backend/
-│   ├── common/                 # Reusable infra: app factory, DB, Redis, RabbitMQ, logging, errors, health
-│   ├── config/                 # Centralized Pydantic v2 environment configuration
-│   ├── gateway/                # API Gateway foundation service
-│   ├── shared/                 # Cross-service DTO envelopes & RabbitMQ event contracts
-│   └── services/
-│       └── base/               # Foundation FastAPI service + isolated Alembic migrations
-├── database/
-│   └── scripts/                # PostgreSQL initialization scripts
-├── docs/
-│   ├── architecture/           # Microservice, DB schema, messaging, and frontend integration standards
-│   └── development/            # Local setup, Docker, Alembic, and Pytest guides
-├── tests/
-│   ├── unit/                   # Isolated unit tests
-│   └── integration/            # Live PostgreSQL, Alembic, Redis, and RabbitMQ tests
-├── docker-compose.yml
-├── pyproject.toml
-├── .env.example
-└── .gitignore
+backend/        common/ (app factory, DB, Redis, RabbitMQ, outbox, security, metrics), config/, gateway/, shared/, services/<name>/
+frontend/       React/Vite app, Dockerfile (dev/build/prod targets), nginx.conf
+tests/          unit/ (no infrastructure) and integration/ (isolated PostgreSQL, Redis, RabbitMQ)
+deploy/         secrets/ and tls/ mounting guides, monitoring/ (Prometheus, Grafana)
+scripts/        test-integration.{sh,ps1}, check_env_isolation.py, update_constraints.sh, ci/
+docs/           architecture/, development/, operations/, prd/
+docker-compose.yml            development stack
+docker-compose.test.yml       isolated integration-test stack
+docker-compose.prod.yml       production application stack (external datastores)
+docker-compose.prod.infra.yml opt-in bundled datastores for local/test use of the production file
+docker-compose.monitoring.yml optional Prometheus + Grafana
 ```
 
-## Quick Start (Docker Compose)
+## Quick start (development)
 
-1. Create your local environment file from the template:
-   ```bash
-   cp .env.example .env
-   ```
-2. Start the foundation stack (PostgreSQL, Redis, RabbitMQ, BASE service, Gateway):
-   ```bash
-   docker compose up --build -d
-   ```
-3. Verify health endpoints:
-   - BASE Service Liveness: `http://localhost:8000/health/live`
-   - BASE Service Readiness: `http://localhost:8000/health/ready`
-   - BASE OpenAPI Docs: `http://localhost:8000/docs`
-   - Gateway Info: `http://localhost:8080/api/v1/gateway/info`
+Requires Docker with Compose v2. Configuration is split by owner; see
+[environment configuration](docs/development/environment.md).
+
+```bash
+cp .env.example .env                   # Compose + shared infrastructure (ports, datastore credentials)
+cp backend/.env.example backend/.env   # backend configuration (edit the placeholder secrets)
+cp frontend/.env.example frontend/.env # optional, public VITE_* values only
+docker compose --env-file .env --env-file backend/.env up --build -d
+```
+
+Both `--env-file` arguments are required; Compose stops with a clear error if `backend/.env` is missing.
+
+- Frontend: `http://localhost:5173` (configurable via `FRONTEND_PORT`)
+- Gateway info: `http://localhost:8080/api/v1/gateway/info`
+- BASE service health / docs: `http://localhost:8000/health/ready`, `http://localhost:8000/docs`
 
 ## Documentation
 
-- [Development & Operations Setup](docs/development/setup.md)
-- [Architecture Overview & Microservice Standards](docs/architecture/overview.md)
-- [Database Schema Ownership & Migration Standards](docs/architecture/database-schemas.md)
-- [RabbitMQ Messaging, Retry & DLQ Standards](docs/architecture/messaging-standards.md)
-- [Frontend Integration Guide](docs/architecture/frontend-integration.md)
+Start with the [documentation index](docs/README.md).
+
+- Architecture: [overview](docs/architecture/overview.md) · [security](docs/architecture/security.md) ·
+  [database](docs/architecture/database-schemas.md) · [messaging](docs/architecture/messaging-standards.md) ·
+  [API standards](docs/architecture/api-standards.md) · [decision records](docs/architecture/decisions/README.md)
+- Development: [setup](docs/development/setup.md) · [environment](docs/development/environment.md)
+- Operations: [production deployment](docs/operations/deployment.md) · [observability](docs/operations/observability.md)

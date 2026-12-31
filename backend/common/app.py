@@ -12,6 +12,7 @@ from common.database import DatabaseManager
 from common.exceptions import register_exception_handlers
 from common.health import DependencyChecker, create_health_router
 from common.logging import CorrelationIdMiddleware, configure_logging, get_logger
+from common.metrics import install_metrics
 from common.rabbitmq import RabbitMQManager
 from common.redis import RedisManager
 from config.config import BaseServiceSettings
@@ -31,6 +32,9 @@ def create_service_app(
     on_shutdown: Iterable[Callable[[FastAPI], Awaitable[None]]] = (),
 ) -> FastAPI:
     """Create a configured FastAPI application adhering to UHMS standards."""
+    if settings.PROCESS_ROLE != "serve":
+        # Migration-only settings relax runtime-key requirements; they must never back a serving process.
+        raise RuntimeError("Refusing to start a service app with PROCESS_ROLE != 'serve'.")
     configure_logging(
         service_name=settings.SERVICE_NAME,
         level=settings.LOG_LEVEL,
@@ -109,6 +113,15 @@ def create_service_app(
         checkers.update(extra_health_checkers)
 
     app.include_router(create_health_router(settings, checkers=checkers))
+    if settings.METRICS_ENABLED:
+        # Never routed by the gateway/nginx; token-protected (see common/metrics.py). Added last => outermost.
+        install_metrics(
+            app,
+            service_name=settings.SERVICE_NAME,
+            service_version=settings.SERVICE_VERSION,
+            bearer_token=settings.METRICS_BEARER_TOKEN or "",
+            checkers=checkers,
+        )
     for router in routers:
         app.include_router(router, prefix=settings.API_V1_PREFIX)
 

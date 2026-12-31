@@ -7,15 +7,26 @@ from typing import ClassVar
 from pydantic import Field, field_validator, model_validator
 
 from common.security import generate_ed25519_keypair
-from config.config import BaseServiceSettings, Environment
+from config.config import BaseServiceSettings, Environment, load_settings
 
 
 class GatewaySettings(BaseServiceSettings):
     """Gateway-specific configuration extending centralized service settings."""
 
     _FIXED_SERVICE_NAME: ClassVar[str] = "gateway"
+    _USES_POSTGRES: ClassVar[bool] = False
 
     SERVICE_NAME: str = "gateway"
+
+    # The gateway is stateless and never opens a database connection. The base settings
+    # require POSTGRES_USER/PASSWORD/DB, which forced operators to hand database
+    # credentials to the edge container. Override them with inert placeholders so the
+    # gateway can run with no DB credentials at all (least privilege). Real values, if
+    # supplied, are still honoured.
+    POSTGRES_USER: str = Field(default="gateway-no-database", min_length=1)
+    POSTGRES_PASSWORD: str = Field(default="gateway-no-database-credential", min_length=1)
+    POSTGRES_DB: str = Field(default="gateway-no-database", min_length=1)
+
     BASE_SERVICE_URL: str = Field(default="http://base-service:8000", min_length=1)
     AUTH_SERVICE_URL: str = Field(default="http://auth-service:8000", min_length=1)
     TENANT_SERVICE_URL: str = Field(default="http://tenant-service:8000", min_length=1)
@@ -79,4 +90,4 @@ class GatewaySettings(BaseServiceSettings):
 
 def get_gateway_settings() -> GatewaySettings:
     """Load and validate GatewaySettings from environment."""
-    return GatewaySettings(SERVICE_NAME="gateway")
+    return load_settings(GatewaySettings, SERVICE_NAME="gateway")

@@ -21,6 +21,8 @@ settings = get_authorization_settings()
 target_schema = settings.POSTGRES_SCHEMA
 target_metadata = Base.metadata
 migration_url = settings.MIGRATION_DATABASE_URL or settings.sqlalchemy_database_uri
+_ssl_context = settings.postgres_ssl_context()
+_connect_args = {"ssl": _ssl_context} if _ssl_context is not None else {}
 
 
 def include_object(
@@ -79,6 +81,7 @@ async def run_async_migrations() -> None:
         section,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=_connect_args,
     )
 
     async with connectable.connect() as connection:

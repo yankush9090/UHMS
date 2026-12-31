@@ -9,7 +9,7 @@ from typing import ClassVar
 from pydantic import Field, field_validator, model_validator
 
 from common.security import generate_ed25519_keypair
-from config.config import BaseServiceSettings, Environment
+from config.config import BaseServiceSettings, Environment, load_settings
 
 
 class TenantSettings(BaseServiceSettings):
@@ -80,10 +80,11 @@ class TenantSettings(BaseServiceSettings):
         if self.TENANT_RUNTIME_DB_USER == self.TENANT_INTERNAL_DB_USER:
             raise ValueError("TENANT_RUNTIME_DB_USER and TENANT_INTERNAL_DB_USER must be distinct roles.")
         if self.APP_ENV == Environment.PRODUCTION:
-            if not self.TENANT_JWT_PRIVATE_KEY_PEM:
-                raise ValueError("TENANT_JWT_PRIVATE_KEY_PEM is required in production.")
-            if not self.SERVICE_PUBLIC_KEYS_JSON:
-                raise ValueError("SERVICE_PUBLIC_KEYS_JSON is required in production.")
+            if self.PROCESS_ROLE == "serve":  # migrate-only containers hold no signing keys
+                if not self.TENANT_JWT_PRIVATE_KEY_PEM:
+                    raise ValueError("TENANT_JWT_PRIVATE_KEY_PEM is required in production.")
+                if not self.SERVICE_PUBLIC_KEYS_JSON:
+                    raise ValueError("SERVICE_PUBLIC_KEYS_JSON is required in production.")
             if not self.TENANT_RUNTIME_DB_PASSWORD:
                 raise ValueError("TENANT_RUNTIME_DB_PASSWORD is required in production.")
             if not self.TENANT_INTERNAL_DB_PASSWORD:
@@ -138,7 +139,7 @@ class TenantSettings(BaseServiceSettings):
 @lru_cache(maxsize=4)
 def get_tenant_settings() -> TenantSettings:
     """Return cached TenantSettings instance."""
-    return TenantSettings(SERVICE_NAME="tenant", POSTGRES_SCHEMA="tenant")
+    return load_settings(TenantSettings, SERVICE_NAME="tenant", POSTGRES_SCHEMA="tenant")
 
 
 def clear_tenant_settings_cache() -> None:

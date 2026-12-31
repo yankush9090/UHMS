@@ -12,7 +12,25 @@ from common.security import (
     generate_ed25519_keypair,
     parse_service_key_registry,
 )
-from config.config import BaseServiceSettings, Environment
+from config.config import WEAK_PASSWORDS, BaseServiceSettings, Environment, load_settings
+
+_MIN_PRODUCTION_DB_PASSWORD_LENGTH = 12
+# Development placeholders shipped in docker-compose.yml / .env.example must never reach production.
+_PLACEHOLDER_MARKERS = ("change_me", "changeme", "dev_password", "example", "placeholder", "not-a-secret")
+
+
+def _require_production_db_password(name: str, value: str | None) -> str:
+    """Return a validated production DB role password or raise. Never generates or substitutes a value."""
+    if value is None or not value.strip():
+        raise ValueError(f"{name} is required in production.")
+    lowered = value.strip().lower()
+    if lowered in WEAK_PASSWORDS:
+        raise ValueError(f"Weak {name} is not permitted in production.")
+    if any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
+        raise ValueError(f"{name} looks like a development placeholder and is not permitted in production.")
+    if len(value) < _MIN_PRODUCTION_DB_PASSWORD_LENGTH:
+        raise ValueError(f"{name} must be at least {_MIN_PRODUCTION_DB_PASSWORD_LENGTH} characters in production.")
+    return value
 
 
 class PlatformSettings(BaseServiceSettings):
@@ -99,10 +117,16 @@ class PlatformSettings(BaseServiceSettings):
         if self.PLATFORM_RUNTIME_DB_USER == self.PLATFORM_INTERNAL_DB_USER:
             raise ValueError("PLATFORM_RUNTIME_DB_USER and PLATFORM_INTERNAL_DB_USER must be distinct roles.")
         if self.APP_ENV == Environment.PRODUCTION:
-            if not self.SERVICE_PRIVATE_KEY_PEM:
-                raise ValueError("SERVICE_PRIVATE_KEY_PEM is required in production.")
-            if not self.SERVICE_PUBLIC_KEYS_JSON:
-                raise ValueError("SERVICE_PUBLIC_KEYS_JSON is required in production.")
+            if self.PROCESS_ROLE == "serve":  # migrate-only containers hold no service identity keys
+                if not self.SERVICE_PRIVATE_KEY_PEM:
+                    raise ValueError("SERVICE_PRIVATE_KEY_PEM is required in production.")
+                if not self.SERVICE_PUBLIC_KEYS_JSON:
+                    raise ValueError("SERVICE_PUBLIC_KEYS_JSON is required in production.")
+            # Role credentials are validated for serving AND migration processes (migrations create the roles).
+            runtime_pw = _require_production_db_password("PLATFORM_RUNTIME_DB_PASSWORD", self.PLATFORM_RUNTIME_DB_PASSWORD)
+            internal_pw = _require_production_db_password("PLATFORM_INTERNAL_DB_PASSWORD", self.PLATFORM_INTERNAL_DB_PASSWORD)
+            if runtime_pw == internal_pw:
+                raise ValueError("Platform runtime and internal DB passwords must be distinct in production.")
         elif not self.SERVICE_PRIVATE_KEY_PEM:
             priv_pem, _ = generate_ed25519_keypair()
             self.SERVICE_PRIVATE_KEY_PEM = priv_pem
@@ -116,4 +140,4 @@ class PlatformSettings(BaseServiceSettings):
 @lru_cache(maxsize=4)
 def get_platform_settings() -> PlatformSettings:
     """Return cached PlatformSettings."""
-    return PlatformSettings(SERVICE_NAME="platform", POSTGRES_SCHEMA="platform")
+    return load_settings(PlatformSettings, SERVICE_NAME="platform", POSTGRES_SCHEMA="platform")

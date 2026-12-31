@@ -24,7 +24,7 @@ Establish the authoritative multi-hospital, multi-branch organizational domain (
 - **Preserves `auth` Boundary (Zero Identity/Crypto Duplication):**
   - References `auth.users.id` solely as immutable `UUID` values with **no cross-schema PostgreSQL foreign keys**.
   - Never stores passwords, credentials, login sessions, or user access/refresh tokens.
-  - Reuses Phase 0 primitives from [security.py](file:///c:/Users/yanku/Documents/UHMS/backend/common/security.py), [context.py](file:///c:/Users/yanku/Documents/UHMS/backend/shared/context.py), [database.py](file:///c:/Users/yanku/Documents/UHMS/backend/common/database.py), [outbox.py](file:///c:/Users/yanku/Documents/UHMS/backend/common/outbox.py), [models.py](file:///c:/Users/yanku/Documents/UHMS/backend/common/models.py), [exceptions.py](file:///c:/Users/yanku/Documents/UHMS/backend/common/exceptions.py), and [logging.py](file:///c:/Users/yanku/Documents/UHMS/backend/common/logging.py).
+  - Reuses Phase 0 primitives from [security.py](../../backend/common/security.py), [context.py](../../backend/shared/context.py), [database.py](../../backend/common/database.py), [outbox.py](../../backend/common/outbox.py), [models.py](../../backend/common/models.py), [exceptions.py](../../backend/common/exceptions.py), and [logging.py](../../backend/common/logging.py).
 - **Preserves `authorization` Boundary (Module 3):**
   - `tenant` proves **active organizational lifecycle and user membership**, not RBAC/ABAC roles or permission policies.
   - Zero `roles`, `permissions`, `role_bindings`, or policy tables belong in `tenant`.

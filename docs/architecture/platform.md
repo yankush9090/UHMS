@@ -4,7 +4,7 @@
 **Service Location:** `backend/services/platform/` (planned on `module/platform`)  
 **Owned PostgreSQL Schema:** `platform`  
 **Database Roles:** `svc_platform_runtime` (Gateway-forwarded Platform Operator API pool) & `svc_platform_internal` (internal APIs & background workers), both `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, non-owner  
-**Approved Specification:** [PRD-04-Platform-Management.md](file:///c:/Users/yanku/Documents/UHMS/docs/prd/PRD-04-Platform-Management.md) (v1.2)  
+**Approved Specification:** [PRD-04-Platform-Management.md](../../docs/prd/PRD-04-Platform-Management.md) (v1.2)  
 **Baseline Alignment:** `origin/dev` @ `c0ac7dfa961828e6aa33eb0c64a094e08cd56ae8`
 
 ---
@@ -53,7 +53,7 @@ flowchart TB
 ```
 
 ### Cross-Service Prerequisite Extensions (Verified Against `origin/dev`)
-During `module/platform` implementation, the following verified prerequisites must be implemented alongside `platform` ([PRD-04 §1.2](file:///c:/Users/yanku/Documents/UHMS/docs/prd/PRD-04-Platform-Management.md#L27)):
+During `module/platform` implementation, the following verified prerequisites must be implemented alongside `platform` ([PRD-04 §1.2](../../docs/prd/PRD-04-Platform-Management.md#L27)):
 1. **`gateway`:** Add `PLATFORM_SERVICE_URL` (`http://platform-service:8000`, port `8004`), route `/api/v1/platform/*`, reject `X-Tenant-Context` (`403 TENANT_CONTEXT_NOT_ALLOWED`), enforce `"mfa" in actor.amr` (`403 MFA_REQUIRED`), propagate `mfa_verified_at`, apply stricter mutation rate limits, and block `/internal/v1/platform/*` (`404`).
 2. **`authorization`:** Register `"platform"` in `SERVICE_TRUST_REGISTRY` & `SERVICE_PUBLIC_KEYS_JSON` (`svc-platform-*`), allow `"platform"` on `GET /internal/v1/authorization/tenants/{id}/rollout`, add `POST/DELETE /internal/v1/authorization/platform/assignments` for operator lifecycle sync, and sync expanded `platform:*` permissions & operator role templates.
 3. **`auth` & Shared Contracts (Mandatory Stage-1 Prerequisite):** Implement full TOTP MFA enrollment, AES-256-GCM encrypted secret storage (`AUTH_MFA_ENCRYPTION_KEY`), replay-protected single-use challenges (`/api/v1/auth/mfa/*`), non-refreshable `auth.sessions.mfa_verified_at` & `amr`, internal `GET /internal/v1/auth/users/lookup` & `PATCH /internal/v1/auth/users/{user_id}/status`, propagate `mfa_verified_at` through Access JWT -> `ActorContext` -> `X-Actor-Assertion`, and add `backend/common/entitlements.py` (`EntitlementClient`, `require_entitlement`).
@@ -150,10 +150,10 @@ stateDiagram-v2
 4. Active subscription's `plan_entitlements` -> `plan_entitlement.enabled` (`PLAN_ENTITLEMENT`)
 5. Global `feature_flags.default_enabled` / deterministic `rollout_percentage` -> (`GLOBAL_ROLLOUT` / `GLOBAL_DEFAULT`)
 
-**Authorization `ALLOW` never overrides a disabled commercial entitlement.** Downstream domain services enforce both `require_permission(...)` and `require_entitlement(...)` ([PRD-04 §3 FR-F](file:///c:/Users/yanku/Documents/UHMS/docs/prd/PRD-04-Platform-Management.md#L150)), verifying version-fenced Redis keys (`plat:ever:{tenant_id}`, `plat:killswitch:{flag_key}`, `plat:entitlements:{tenant_id}:v{ver}`, TTL clamped to override expiry) or calling `/internal/v1/platform/tenants/{id}/entitlements` — failing closed with `503 ENTITLEMENT_DEPENDENCY_UNAVAILABLE` if Redis or `platform` is unavailable without verified state.
+**Authorization `ALLOW` never overrides a disabled commercial entitlement.** Downstream domain services enforce both `require_permission(...)` and `require_entitlement(...)` ([PRD-04 §3 FR-F](../../docs/prd/PRD-04-Platform-Management.md#L150)), verifying version-fenced Redis keys (`plat:ever:{tenant_id}`, `plat:killswitch:{flag_key}`, `plat:entitlements:{tenant_id}:v{ver}`, TTL clamped to override expiry) or calling `/internal/v1/platform/tenants/{id}/entitlements` — failing closed with `503 ENTITLEMENT_DEPENDENCY_UNAVAILABLE` if Redis or `platform` is unavailable without verified state.
 
 ---
 
 ## 5. Pre-Implementation Verification Checklist
 
-Before merging `module/platform` into `dev`, execute the 5-stage build plan in [PRD-04 §9](file:///c:/Users/yanku/Documents/UHMS/docs/prd/PRD-04-Platform-Management.md#L392) (`Auth -> Authorization -> Tenant -> Gateway -> Platform`) and pass all **20 acceptance scenarios** in [PRD-04 §8.2](file:///c:/Users/yanku/Documents/UHMS/docs/prd/PRD-04-Platform-Management.md#L365-L388) — including MFA step-up replay/refresh-bypass checks and all mandatory negative security tests (`forged app.internal_service`, `missing signed assertions`, `cross-tenant access`, `platform operator clinical denial`, `stale entitlement cache`, `duplicate financial transactions`, `last-super-admin guard`, `audit write rollback`, and `partial onboarding crash/resume/abort`) — alongside `auth`, `tenant`, `authorization`, and `gateway` regression suites.
+Before merging `module/platform` into `dev`, execute the 5-stage build plan in [PRD-04 §9](../../docs/prd/PRD-04-Platform-Management.md#L392) (`Auth -> Authorization -> Tenant -> Gateway -> Platform`) and pass all **20 acceptance scenarios** in [PRD-04 §8.2](../../docs/prd/PRD-04-Platform-Management.md#L365-L388) — including MFA step-up replay/refresh-bypass checks and all mandatory negative security tests (`forged app.internal_service`, `missing signed assertions`, `cross-tenant access`, `platform operator clinical denial`, `stale entitlement cache`, `duplicate financial transactions`, `last-super-admin guard`, `audit write rollback`, and `partial onboarding crash/resume/abort`) — alongside `auth`, `tenant`, `authorization`, and `gateway` regression suites.
