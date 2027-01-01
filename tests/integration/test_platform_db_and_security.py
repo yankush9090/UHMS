@@ -326,6 +326,8 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
         AUTH_OUTBOX_ENCRYPTION_KEY=outbox_enc_key,
         AUTH_MFA_ENCRYPTION_KEY=mfa_enc_key,
         AUTH_MFA_FRESHNESS_SECONDS=900,
+        # Test-only headroom: every login here comes from one in-process client IP (production default is 10/60s).
+        AUTH_LOGIN_RATE_LIMIT_MAX=500,
         SERVICE_PUBLIC_KEYS_JSON=svc_pub_json,
     )
     tenant_cfg = TenantSettings(
@@ -504,6 +506,15 @@ async def test_platform_full_e2e_mfa_step_up_onboarding_ledger_entitlements_and_
                     json={"user_id": str(sa_uid), "role_code": "platform_super_admin", "reason": "Bootstrap Root SA"},
                 )
                 assert r_role.status_code == 200
+
+            # Test isolation: earlier modules leave `rl:login:ip:*` counters in the shared Redis (fixed 60 s window).
+            # On a fast runner they are still live here and would turn the first login into a 429. Delete only
+            # those keys (never FLUSHDB) so this test does not depend on wall-clock time or module order.
+            _rl_client = auth_app.state.redis_manager.get_client()
+            assert _rl_client is not None
+            _stale = [k async for k in _rl_client.scan_iter(match="rl:login:ip:*", count=500)]
+            if _stale:
+                await _rl_client.delete(*_stale)
 
             # 1. Acceptance #1 & #19: Password login -> MFA enrollment -> Challenge -> Verify -> Replay Denied
             r_login = await gw.post("/api/v1/auth/login", json={"identifier": sa_email, "password": sa_pw})
