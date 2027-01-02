@@ -119,12 +119,12 @@ Tables created by `backend/services/auth/migrations/versions/0001_initial_auth_s
 
 ```bash
 # Validate Compose & run isolated auth migrations
-docker compose config --quiet
-docker compose run --rm auth-migrate
+docker compose --env-file .env --env-file backend/.env config --quiet
+docker compose --env-file .env --env-file backend/.env run --rm auth-migrate
 
 # Check current auth schema migration revision
-docker compose run --rm --no-deps auth-migrate alembic -c /app/services/auth/alembic.ini current
+docker compose --env-file .env --env-file backend/.env run --rm --no-deps auth-migrate alembic -c /app/services/auth/alembic.ini current
 
-# Run unit + integration tests inside the auth-service container on the Compose network
-docker run --rm -u 0 --network uhms_uhms-network --env-file .env -v "${PWD}:/workspace" -w /workspace -e PYTHONPATH=/workspace/backend -e INTEGRATION_TESTS=1 uhms-auth-service:latest sh -c "pip install --no-cache-dir -q -r /workspace/backend/requirements-dev.txt && pytest -v"
+# Run the auth integration tests on the isolated test stack (own PostgreSQL/Redis/RabbitMQ; never touches the dev stack)
+bash scripts/test-integration.sh tests/integration/test_auth_db_and_security.py -v
 ```

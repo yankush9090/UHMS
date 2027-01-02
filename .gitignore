@@ -38,6 +38,10 @@ coverage.xml
 .env
 .env.local
 .env.*.local
+# Any other local env file (e.g. .env.test, .env.production) stays untracked; templates are explicitly kept.
+.env.*
+!.env.example
+!.env.*.example
 *.pem
 *.key
 
@@ -58,3 +62,15 @@ frontend/node_modules/
 frontend/dist/
 frontend/build/
 frontend/.next/
+
+# Stray Windows cache folder created by a tool expanding %SystemDrive% literally (not project data)
+/backend/%SystemDrive%/
+
+# Production secrets are mounted from files and must never be committed (README stays tracked)
+/deploy/secrets/*
+!/deploy/secrets/README.md
+
+# Datastore CA certificates are deployment specific; only the README / .gitkeep are tracked.
+/deploy/tls/*
+!/deploy/tls/README.md
+!/deploy/tls/.gitkeep

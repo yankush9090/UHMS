@@ -1,0 +1,8 @@
+# Files executed inside Linux containers or CI must keep LF line endings, otherwise they fail with
+# `\r: command not found` / parse errors when checked out on Windows (core.autocrlf=true).
+*.sh text eol=lf
+Dockerfile* text eol=lf
+.dockerignore text eol=lf
+docker-compose*.yml text eol=lf
+frontend/nginx.conf text eol=lf
+.github/**/*.yml text eol=lf

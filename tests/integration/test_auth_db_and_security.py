@@ -43,6 +43,34 @@ def _run_auth_migrations() -> None:
     command.upgrade(Config(str(auth_ini)), "head")
 
 
+_BROKER_READY_TIMEOUT_SECONDS = 30.0
+
+
+async def _wait_for_broker_connection(
+    manager: RabbitMQManager,
+    *,
+    timeout: float = _BROKER_READY_TIMEOUT_SECONDS,
+    interval: float = 0.25,
+) -> None:
+    """Poll until `manager` holds a live broker connection, re-attempting `connect()` each round.
+
+    `RabbitMQManager.connect()` makes one bounded attempt and degrades gracefully on failure (by design: the
+    production relay loop simply retries). A test that invokes the relay exactly once has no such retry, so a single
+    transient connect failure surfaced as `published == 0` (every publish raising `ConnectionError`). Waiting on the
+    real connection state - not a fixed sleep - removes that dependency without touching production behaviour.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        await manager.connect()  # no-op when already connected
+        connection = manager._connection
+        if manager._exchange is not None and connection is not None and not connection.is_closed:
+            return
+        if loop.time() >= deadline:
+            pytest.fail(f"Timed out after {timeout:.0f}s waiting for the Auth RabbitMQ manager to connect")
+        await asyncio.sleep(interval)
+
+
 async def test_svc_auth_role_restrictions_and_rls_pool_safety() -> None:
     await asyncio.to_thread(_run_auth_migrations)
 
@@ -407,6 +435,8 @@ async def test_auth_full_lifecycle_gateway_security_concurrency_and_outbox() -> 
                 )
                 raw_reset_token = decrypted["reset_url"].split("token=", 1)[1]
 
+                # Single relay call (worker disabled): make sure the broker connection is really up first.
+                await _wait_for_broker_connection(auth_app.state.rabbitmq_manager)
                 relay_res = await relay_outbox_batch(
                     s,
                     AuthOutboxEvent,

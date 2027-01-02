@@ -1,0 +1,129 @@
+# ==============================================================================
+# OPTIONAL bundled single-host infrastructure (PostgreSQL, Redis, RabbitMQ) for docker-compose.prod.yml.
+#
+#   docker compose --env-file .env.production -f docker-compose.prod.yml -f docker-compose.prod.infra.yml up -d --build
+#
+# For local / single-host / test use only: the bundled datastores are PLAINTEXT, so also set
+# DATASTORE_TLS_REQUIRED=false. Production deployments should use external, TLS-protected services and the base
+# file alone (docker-compose.prod.yml has no dependency on these containers).
+#
+# Because this file is selected explicitly, it also makes every application container WAIT for the bundled
+# datastores to be healthy (a hard dependency): the stack will not start against an unavailable database or broker.
+# ==============================================================================
+name: uhms-prod
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-dep-healthy: &dep-healthy {condition: service_healthy}   # required (compose default): startup fails if it cannot be met
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    init: true
+    logging: *logging
+    networks: [uhms-prod]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+    secrets: [postgres_admin_password]
+    volumes:
+      - uhms_prod_postgres:/var/lib/postgresql/data
+      - ./database/scripts/init_schemas.sql:/docker-entrypoint-initdb.d/01-init-schemas.sql:ro
+    read_only: true
+    tmpfs: ["/tmp", "/var/run/postgresql"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 1G}
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    init: true
+    logging: *logging
+    networks: [uhms-prod]
+    user: "999:1000"
+    secrets: [redis_password]
+    command:
+      - sh
+      - -c
+      - 'exec redis-server --requirepass "$$(cat /run/secrets/redis_password)" --appendonly yes --dir /data'
+    volumes:
+      - uhms_prod_redis:/data
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$(cat /run/secrets/redis_password)" redis-cli ping | grep -q PONG']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 256M}
+
+  rabbitmq:
+    image: rabbitmq:3.13-alpine
+    restart: unless-stopped
+    init: true
+    logging: *logging
+    networks: [uhms-prod]
+    user: "100:101"          # the broker's own user, so entrypoint / healthcheck / server share one uid
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?RABBITMQ_USER must be set}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_VHOST:-/}
+    secrets: [rabbitmq_password]
+    # RabbitMQ 3.13 rejects RABBITMQ_DEFAULT_PASS_FILE (deprecated). Read the secret file inside the container and
+    # export it only into the broker process, so it never appears in the container's configured environment.
+    entrypoint:
+      - sh
+      - -c
+      - 'export RABBITMQ_DEFAULT_PASS="$$(cat /run/secrets/rabbitmq_password)"; exec docker-entrypoint.sh rabbitmq-server'
+    volumes:
+      - uhms_prod_rabbitmq:/var/lib/rabbitmq
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 15s
+      retries: 8
+      start_period: 120s
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 768M}
+
+
+  # ---- hard dependencies on the bundled datastores ---------------------------------------------------------------
+  base-migrate:           {depends_on: {postgres: *dep-healthy}}
+  auth-migrate:           {depends_on: {postgres: *dep-healthy}}
+  tenant-migrate:         {depends_on: {postgres: *dep-healthy}}
+  authorization-migrate:  {depends_on: {postgres: *dep-healthy}}
+  platform-migrate:       {depends_on: {postgres: *dep-healthy}}
+  base-service:           {depends_on: {redis: *dep-healthy, rabbitmq: *dep-healthy}}
+  auth-service:           {depends_on: {redis: *dep-healthy, rabbitmq: *dep-healthy}}
+  tenant-service:         {depends_on: {redis: *dep-healthy, rabbitmq: *dep-healthy}}
+  authorization-service:  {depends_on: {redis: *dep-healthy, rabbitmq: *dep-healthy}}
+  platform-service:       {depends_on: {redis: *dep-healthy, rabbitmq: *dep-healthy}}
+  gateway:                {depends_on: {redis: *dep-healthy}}
+
+volumes:
+  uhms_prod_postgres:
+  uhms_prod_redis:
+  uhms_prod_rabbitmq:

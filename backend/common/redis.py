@@ -36,6 +36,7 @@ class RedisManager:
             decode_responses=True,
             socket_connect_timeout=self._settings.REDIS_CONNECT_TIMEOUT,
             socket_timeout=self._settings.REDIS_SOCKET_TIMEOUT,
+            **self._settings.redis_tls_kwargs(),
         )
         try:
             await self._client.ping()

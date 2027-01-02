@@ -92,7 +92,7 @@ from services.platform.schemas import (
     UsageCounterPublic,
 )
 from shared.context import ActorContext
-from shared.events import MAX_DLQ_REPLAY_COUNT, EventEnvelope
+from shared.events import EventEnvelope
 
 logger = get_logger("uhms.platform.service")
 

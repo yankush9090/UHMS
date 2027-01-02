@@ -1,0 +1,23 @@
+# Gitleaks configuration for UHMS.
+# Extends the default open-source ruleset; the allowlist below only covers placeholder values that are
+# intentionally committed (template files and clearly dummy CI/test credentials).
+title = "UHMS gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Template files and dummy credentials that are intentionally committed"
+paths = [
+  '''(^|/)\.env\.example$''',
+  '''(^|/)\.env\.[a-z]+\.example$''',
+  '''package-lock\.json$''',
+]
+regexes = [
+  '''ci-dummy-not-a-secret''',
+  '''ci_admin_pw''',
+  # False positive: the generic-api-key rule captures the *type annotation* `Ed25519PrivateKey` from
+  # `self._private_key: Ed25519PrivateKey = load_ed25519_private_key(...)` (auth and tenant services).
+  # Exact-match only, so it cannot hide a real key.
+  '''^Ed25519PrivateKey$''',
+]

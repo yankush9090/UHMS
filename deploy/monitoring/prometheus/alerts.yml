@@ -1,0 +1,110 @@
+# UHMS initial alert rules. Every expression uses a metric that exists today (common/metrics.py or RabbitMQ's
+# rabbitmq_prometheus plugin). Thresholds are conservative starting points for a small environment and MUST be tuned
+# against real production traffic (see docs/operations/observability.md#alert-rules).
+groups:
+  - name: uhms-availability
+    rules:
+      - alert: ServiceDown
+        expr: up{job="uhms-services"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} is not scrapable"
+          description: "Prometheus could not scrape /metrics for 2 minutes (service down, wrong token or metrics disabled)."
+
+      - alert: ServiceNotReady
+        expr: uhms_service_ready == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.service }} readiness failing"
+          description: "A required readiness check has failed for 5 minutes. See uhms_dependency_up for which one."
+
+      - alert: DependencyDown
+        expr: uhms_dependency_up == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.service }}: {{ $labels.check }} unhealthy"
+          description: "Readiness check {{ $labels.check }} has been failing for 5 minutes."
+
+  - name: uhms-http
+    rules:
+      - alert: HighHttp5xxRatio
+        expr: |
+          sum by (service) (rate(uhms_http_requests_total{status=~"5.."}[5m]))
+            / sum by (service) (rate(uhms_http_requests_total[5m])) > 0.05
+          and sum by (service) (rate(uhms_http_requests_total[5m])) > 0.1
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.service }}: more than 5% of requests fail with 5xx"
+          description: "5xx ratio above 5% for 5 minutes with at least 0.1 req/s. Tune both numbers to real traffic."
+
+      - alert: HighRequestLatencyP95
+        expr: |
+          histogram_quantile(0.95, sum by (service, le) (rate(uhms_http_request_duration_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.service }}: p95 latency above 1s"
+          description: "95th percentile request latency above 1 second for 10 minutes. Tune to the product latency SLO."
+
+  - name: uhms-events
+    rules:
+      - alert: ConsumerEventFailures
+        expr: sum by (service) (increase(uhms_consumer_events_total{result="error"}[10m])) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.service }}: event handler errors"
+          description: "Handler errors for 10 minutes. Each failed message is retried (x-retry-count) and finally dead-lettered."
+
+      - alert: OutboxEventsFailed
+        expr: sum by (service) (increase(uhms_outbox_events_total{result="failed"}[15m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.service }}: outbox events permanently failed"
+          description: "Outbox rows exhausted their publish attempts and are marked failed. Investigate RabbitMQ and replay."
+
+      - alert: BackgroundWorkerStopped
+        expr: uhms_worker_up == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.service }}: {{ $labels.worker }} worker stopped"
+          description: "The outbox/consumer asyncio task has exited."
+
+      - alert: RabbitMQQueueBacklog
+        expr: rabbitmq_detailed_queue_messages_ready{queue!~".*[.]dlq.*"} > 1000
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Queue {{ $labels.queue }} backlog above 1000"
+          description: "Ready messages above 1000 for 10 minutes: consumers are slow or stopped. Tune the threshold per queue."
+
+      - alert: DeadLetterQueueNotEmpty
+        expr: rabbitmq_detailed_queue_messages_ready{queue=~".*[.]dlq"} > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Dead-letter queue {{ $labels.queue }} holds messages"
+          description: "Messages are waiting for operator inspection/replay."
+
+      - alert: DeadLetterQueueGrowing
+        expr: delta(rabbitmq_detailed_queue_messages_ready{queue=~".*[.]dlq"}[15m]) > 10
+        labels: {severity: critical}
+        annotations:
+          summary: "Dead-letter queue {{ $labels.queue }} grew by more than 10 in 15 minutes"
+          description: "A poison-message or downstream-outage pattern is likely."
+
+  - name: uhms-database
+    rules:
+      - alert: DatabasePoolNearExhaustion
+        expr: |
+          uhms_db_pool_connections{state="checked_out"} / on (service) uhms_db_pool_capacity > 0.9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.service }}: over 90% of the DB pool is checked out"
+          description: "Pool capacity is DB_POOL_SIZE + DB_MAX_OVERFLOW. Sustained saturation causes request timeouts (DB_POOL_TIMEOUT)."

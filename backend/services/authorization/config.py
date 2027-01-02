@@ -9,11 +9,10 @@ from typing import ClassVar
 from pydantic import Field, field_validator, model_validator
 
 from common.security import (
-    ServiceKeyBinding,
     generate_ed25519_keypair,
     parse_service_key_registry,
 )
-from config.config import BaseServiceSettings, Environment
+from config.config import BaseServiceSettings, Environment, load_settings
 
 
 class AuthorizationSettings(BaseServiceSettings):
@@ -96,10 +95,11 @@ class AuthorizationSettings(BaseServiceSettings):
         if len({self.AUTHZ_RUNTIME_DB_USER, self.AUTHZ_INTERNAL_DB_USER, self.AUTHZ_PLATFORM_DB_USER}) < 3:
             raise ValueError("AUTHZ_RUNTIME_DB_USER, AUTHZ_INTERNAL_DB_USER, and AUTHZ_PLATFORM_DB_USER must be distinct roles.")
         if self.APP_ENV == Environment.PRODUCTION:
-            if not self.SERVICE_PRIVATE_KEY_PEM:
-                raise ValueError("SERVICE_PRIVATE_KEY_PEM is required in production.")
-            if not self.SERVICE_PUBLIC_KEYS_JSON:
-                raise ValueError("SERVICE_PUBLIC_KEYS_JSON is required in production.")
+            if self.PROCESS_ROLE == "serve":  # migrate-only containers hold no service identity keys
+                if not self.SERVICE_PRIVATE_KEY_PEM:
+                    raise ValueError("SERVICE_PRIVATE_KEY_PEM is required in production.")
+                if not self.SERVICE_PUBLIC_KEYS_JSON:
+                    raise ValueError("SERVICE_PUBLIC_KEYS_JSON is required in production.")
             if not self.AUTHZ_RUNTIME_DB_PASSWORD:
                 raise ValueError("AUTHZ_RUNTIME_DB_PASSWORD is required in production.")
             if not self.AUTHZ_INTERNAL_DB_PASSWORD:
@@ -166,7 +166,7 @@ class AuthorizationSettings(BaseServiceSettings):
 @lru_cache(maxsize=4)
 def get_authorization_settings() -> AuthorizationSettings:
     """Return cached AuthorizationSettings instance."""
-    return AuthorizationSettings(SERVICE_NAME="authorization", POSTGRES_SCHEMA="authorization")
+    return load_settings(AuthorizationSettings, SERVICE_NAME="authorization", POSTGRES_SCHEMA="authorization")
 
 
 def clear_authorization_settings_cache() -> None:

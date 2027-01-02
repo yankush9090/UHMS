@@ -38,11 +38,11 @@ Establish an enterprise-grade, centralized, fail-closed **Hybrid RBAC + ABAC Aut
 
 Verified directly against repository source on `module/authorization` (identical to `origin/dev` and `dev`):
 
-- **`ActorContext` ([context.py](file:///c:/Users/yanku/Documents/UHMS/backend/shared/context.py)):** Frozen Pydantic model with `user_id`, `session_id`, `actor_type`, `service_name`, `tenant_id`, `branch_id`, `correlation_id` (**`amr` is not present yet**).
-- **Auth Access JWT ([service.py](file:///c:/Users/yanku/Documents/UHMS/backend/services/auth/service.py#L148-L163)):** Emits `"amr": amr` (e.g., `["pwd"]`), `"iss": "uhms-auth"`, `"aud": "uhms-api"`, `"sub"`, `"sid"`, `"jti"`, `"ver"`, `"token_type": "access"`. Currently `validate_user_access_token`, `mint_actor_assertion`, and `verify_actor_assertion` ([security.py](file:///c:/Users/yanku/Documents/UHMS/backend/common/security.py#L249-L413)) do not propagate `amr`.
-- **Tenant Context Token ([security.py](file:///c:/Users/yanku/Documents/UHMS/backend/common/security.py#L516-L544)):** EdDSA JWT (`iss="uhms-tenant"`, `aud="uhms-gateway"`, `token_type="tenant_context"`) carrying `sub`, `sid`, `tenant_id`, `branch_id`, `ver`, `h_ver`, `b_ver`, `jti`, `iat`, `exp`, validated fail-closed via Redis positive gates + Gateway fallback to `POST /internal/v1/tenant/context/verify`.
-- **Tenant Dual Database Roles ([0003_tenant_dual_roles.py](file:///c:/Users/yanku/Documents/UHMS/backend/services/tenant/migrations/versions/0003_tenant_dual_roles.py)):** `svc_tenant_runtime` (public API pool, `allow_internal_service=False`, RLS excludes `app.internal_service`) and `svc_tenant_internal` (internal/worker pool, `allow_internal_service=True`).
-- **Tenant Onboarding & Events ([service.py](file:///c:/Users/yanku/Documents/UHMS/backend/services/tenant/service.py#L265-L293)):**
+- **`ActorContext` ([context.py](../../backend/shared/context.py)):** Frozen Pydantic model with `user_id`, `session_id`, `actor_type`, `service_name`, `tenant_id`, `branch_id`, `correlation_id` (**`amr` is not present yet**).
+- **Auth Access JWT ([service.py](../../backend/services/auth/service.py#L148-L163)):** Emits `"amr": amr` (e.g., `["pwd"]`), `"iss": "uhms-auth"`, `"aud": "uhms-api"`, `"sub"`, `"sid"`, `"jti"`, `"ver"`, `"token_type": "access"`. Currently `validate_user_access_token`, `mint_actor_assertion`, and `verify_actor_assertion` ([security.py](../../backend/common/security.py#L249-L413)) do not propagate `amr`.
+- **Tenant Context Token ([security.py](../../backend/common/security.py#L516-L544)):** EdDSA JWT (`iss="uhms-tenant"`, `aud="uhms-gateway"`, `token_type="tenant_context"`) carrying `sub`, `sid`, `tenant_id`, `branch_id`, `ver`, `h_ver`, `b_ver`, `jti`, `iat`, `exp`, validated fail-closed via Redis positive gates + Gateway fallback to `POST /internal/v1/tenant/context/verify`.
+- **Tenant Dual Database Roles ([0003_tenant_dual_roles.py](../../backend/services/tenant/migrations/versions/0003_tenant_dual_roles.py)):** `svc_tenant_runtime` (public API pool, `allow_internal_service=False`, RLS excludes `app.internal_service`) and `svc_tenant_internal` (internal/worker pool, `allow_internal_service=True`).
+- **Tenant Onboarding & Events ([service.py](../../backend/services/tenant/service.py#L265-L293)):**
   - `tenant.hospital.registered.v1`: `{"hospital_id", "code", "status", "primary_branch_id", "provisioned_by"}` *(does NOT carry `bootstrap_owner_user_id`)*
   - `tenant.membership.granted.v1`: `{"tenant_id", "user_id", "all_branches", "is_bootstrap_owner", "membership_version"}` *(carries `is_bootstrap_owner=True` during hospital onboarding)*
   - `tenant.membership.updated.v1` / `tenant.membership.revoked.v1`: `{"tenant_id", "user_id", "status", "all_branches", "membership_version"}`
@@ -298,8 +298,8 @@ Per Module 2, `ActorContext.branch_id = None` is valid only when `all_branches =
 ### 8.1 Auth `amr` Propagation (Backward-Compatible Phase 0 Extension)
 - Auth (`backend/services/auth/service.py`) already emits `"amr": ["pwd"]` in Access JWTs.
 - Module 3 extends cleanly without breaking existing services:
-  1. [context.py](file:///c:/Users/yanku/Documents/UHMS/backend/shared/context.py): Add `amr: tuple[str, ...] = ()` to `ActorContext`.
-  2. [security.py](file:///c:/Users/yanku/Documents/UHMS/backend/common/security.py): `validate_user_access_token()` parses optional `payload.get("amr")` into `tuple[str, ...]` (older tokens lacking `amr` yield `()`). `mint_actor_assertion()` serializes `"amr": list(actor.amr)`; `verify_actor_assertion()` restores `amr=tuple(...)` (`()` if absent in older assertions).
+  1. [context.py](../../backend/shared/context.py): Add `amr: tuple[str, ...] = ()` to `ActorContext`.
+  2. [security.py](../../backend/common/security.py): `validate_user_access_token()` parses optional `payload.get("amr")` into `tuple[str, ...]` (older tokens lacking `amr` yield `()`). `mint_actor_assertion()` serializes `"amr": list(actor.amr)`; `verify_actor_assertion()` restores `amr=tuple(...)` (`()` if absent in older assertions).
   3. Gateway strips any client-supplied `x-amr`, `x-roles`, `x-permissions`, `x-break-glass`, `x-authz-scope` via `RESERVED_INTERNAL_HEADERS`.
   4. **Missing/Empty/Untrusted `amr` Security Rule:** `amr = ()` is **never** treated as MFA-authenticated (`requires_mfa=True` checks `"mfa" in actor.amr` and fails closed with `403 MFA_REQUIRED`).
 

@@ -1,124 +1,145 @@
-# UHMS Development & Operations Guide
+# UHMS Development Guide
 
 ## 1. Prerequisites
 
-- Python `3.11+` (recommended `3.12`)
-- Docker Desktop / Docker Engine with Docker Compose v2
-- Git
-
-## 2. Environment Configuration
-
-Copy `.env.example` to `.env` in the repository root and set strong credentials:
-
-```bash
-cp .env.example .env
-```
-
-Key environment variables:
-
-| Variable | Description | Example |
+| Tool | Version | Notes |
 |---|---|---|
-| `APP_ENV` | `development`, `testing`, or `production` | `development` |
-| `SERVICE_NAME` | Active service identifier | `base` |
-| `CORS_ORIGINS` | Allowed frontend origins (CSV or JSON array) | `http://localhost:3000,http://localhost:5173` |
-| `POSTGRES_HOST` / `POSTGRES_PORT` | PostgreSQL host and port | `localhost` / `5432` |
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | PostgreSQL credentials and database | `uhms_user` / `...` / `uhms` |
-| `POSTGRES_SCHEMA` | Owned PostgreSQL schema for the service | `base` |
-| `REDIS_ENABLED` / `REDIS_HOST` / `REDIS_PASSWORD` | Redis toggle and connection | `true` / `localhost` |
-| `RABBITMQ_ENABLED` / `RABBITMQ_HOST` / `RABBITMQ_USER` / `RABBITMQ_PASSWORD` | RabbitMQ toggle and connection | `true` / `localhost` |
-| `LOG_LEVEL` / `LOG_FORMAT` | `DEBUG..CRITICAL` and `json` or `console` | `INFO` / `json` |
+| Docker Engine / Docker Desktop | Compose v2 (`docker compose`) | the supported way to run the full stack and the integration tests |
+| Python | **3.12.16** (matches `backend/Dockerfile`; `pyproject.toml` allows 3.11+) | only needed to run backend code or tests directly on the host |
+| Node.js | **20.x** (`frontend/.nvmrc`; `engines` in `package.json`) with npm ≥ 10 | frontend development |
+| Git | any recent | |
 
-> **Production Safety:** Setting `APP_ENV=production` rejects `DEBUG=true`, weak/default database or RabbitMQ passwords, and wildcard `*` CORS origins with credentials enabled.
+Without a host Python you can still run everything through Docker (see sections 4 and 6).
 
-## 3. Running with Docker Compose
+## 2. Environment configuration
 
-Build and start PostgreSQL, Redis, RabbitMQ, BASE service, and API Gateway:
+Configuration is split by owner; full rules, precedence and validation are in [environment.md](environment.md).
 
 ```bash
-docker compose up --build -d
+cp .env.example .env                    # root: Compose interpolation + shared infrastructure (ports, datastore credentials)
+cp backend/.env.example backend/.env    # backend settings; replace every placeholder secret
+cp frontend/.env.example frontend/.env  # optional: public VITE_* values only
 ```
 
-Check container status and logs:
+> **Always pass both env files to Compose** (later file wins). Compose stops with
+> `APP_ENV is not set - backend/.env was not loaded` if `backend/.env` is missing, instead of starting on defaults.
+> Set it once per shell with `COMPOSE_ENV_FILES=.env,backend/.env` (PowerShell: `$env:COMPOSE_ENV_FILES=".env,backend/.env"`).
+
+Production never reads `backend/.env`; it uses `.env.production` plus Docker secrets
+([deployment.md](../operations/deployment.md)). `APP_ENV=production` rejects `DEBUG=true`, weak or default passwords
+and wildcard CORS with credentials.
+
+## 3. Run the full stack (development Compose)
 
 ```bash
-docker compose ps
-docker compose logs -f base-service
+docker compose --env-file .env --env-file backend/.env up --build -d
+docker compose --env-file .env --env-file backend/.env ps
+docker compose --env-file .env --env-file backend/.env logs -f gateway
+docker compose --env-file .env --env-file backend/.env down        # keep volumes
+docker compose --env-file .env --env-file backend/.env down -v     # DESTRUCTIVE: wipes database, Redis and RabbitMQ data
 ```
 
-Stop the stack (preserving persistent volumes):
+Start-up order is enforced: PostgreSQL/Redis/RabbitMQ healthy → `base-migrate` → `auth-migrate` → `tenant-migrate` →
+`authorization-migrate` → `platform-migrate` (strictly one at a time) → services → gateway → frontend. A failed migration
+stops everything that depends on it.
+
+| URL | What |
+|---|---|
+| `http://localhost:5173` | frontend (Vite dev server) |
+| `http://localhost:8080/api/v1/gateway/info` | gateway |
+| `http://localhost:8000/health/ready`, `/docs` | BASE service (other services: ports 8001–8004, see root `.env`) |
+| `http://localhost:15672` | RabbitMQ management UI |
+
+## 4. Backend on the host (optional)
 
 ```bash
-docker compose down
+python -m venv .venv && source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
+pip install -r backend/requirements-dev.txt -c backend/constraints-dev.txt
+docker compose --env-file .env --env-file backend/.env up -d postgres redis rabbitmq
+PYTHONPATH=backend uvicorn services.base.main:app --port 8000 --reload   # backend/.env is found relative to the package, from any directory
 ```
 
-Stop and wipe volumes (destructive):
+Run a different service by changing the module (`services.auth.main:app`, `gateway.main:app`, ...); each service needs
+its own database role and keys from `backend/.env`.
+
+## 5. Frontend
 
 ```bash
-docker compose down -v
+cd frontend
+npm ci
+npm run dev          # http://localhost:5173
+npm run lint         # ESLint (flat config)
+npm run typecheck    # tsc --noEmit
+npm test             # Vitest
+npm run build        # typecheck + production bundle
 ```
 
-## 4. Running Locally (Without Full App Container)
+## 6. Tests
 
-1. Create and activate a virtual environment:
-   ```bash
-   python -m venv .venv
-   # Windows PowerShell:
-   .venv\Scripts\Activate.ps1
-   # Linux/macOS:
-   source .venv/bin/activate
-   ```
-2. Install dependencies:
-   ```bash
-   pip install -r backend/requirements-dev.txt
-   ```
-3. Start backing infrastructure via Docker if needed:
-   ```bash
-   docker compose up -d postgres redis rabbitmq
-   ```
-4. Set `PYTHONPATH=backend` (or run from `backend/`) and start the BASE service:
-   ```bash
-   uvicorn services.base.main:app --app-dir backend --reload --host 0.0.0.0 --port 8000
-   ```
-5. Start the API Gateway (optional, port `8080`):
-   ```bash
-   uvicorn gateway.main:app --app-dir backend --reload --host 0.0.0.0 --port 8080
-   ```
+| Scope | Command | Needs |
+|---|---|---|
+| Unit tests (no infrastructure) | `pytest tests/unit -q` | host Python venv |
+| Everything incl. integration, **isolated stack** | `bash scripts/test-integration.sh` (Windows PowerShell: `scripts\test-integration.ps1`) | Docker only |
+| One file on the isolated stack | `bash scripts/test-integration.sh tests/integration/test_postgres.py -v` | Docker only |
+| Frontend | `cd frontend && npm test` | Node 20 |
 
-## 5. Database Migration Commands (Alembic)
+`docker-compose.test.yml` brings up its own PostgreSQL, Redis, RabbitMQ and a BASE service on private networks with
+throw-away credentials from `.env.test.example`, runs pytest in a container, and always tears everything down (it never
+touches the development stack or its volumes). Integration tests are marked `integration`; unit tests are not marked, so
+use the path (`tests/unit`) rather than `-m unit`.
 
-Run migrations from the repository root (ensure `.env` points to PostgreSQL):
+## 7. Database migrations
+
+Each service has its own Alembic configuration. In the Compose stack migrations run automatically (section 3). Manually:
 
 ```bash
-# Upgrade to latest revision
-alembic -c backend/services/base/alembic.ini upgrade head
-
-# Check current revision
-alembic -c backend/services/base/alembic.ini current
-
-# Create a new revision for the base service
-alembic -c backend/services/base/alembic.ini revision -m "describe_change"
-
-# Roll back one revision
-alembic -c backend/services/base/alembic.ini downgrade -1
+docker compose --env-file .env --env-file backend/.env run --rm auth-migrate                       # upgrade head
+docker compose --env-file .env --env-file backend/.env run --rm --no-deps auth-migrate \
+  alembic -c /app/services/auth/alembic.ini current
+alembic -c backend/services/base/alembic.ini revision -m "describe_change"                         # host venv: new revision
 ```
 
-## 6. Testing Commands (Pytest)
+Never edit an applied migration; add a new revision. Run `bash scripts/ci/check_migrations.sh` (disposable PostgreSQL)
+to prove upgrade → downgrade → upgrade for every service. Details: [database-schemas.md](../architecture/database-schemas.md).
 
-`pyproject.toml` configures `pythonpath = ["backend"]`, `asyncio_mode = "auto"`, and markers (`unit`, `integration`).
+## 8. Other stacks
 
-```bash
-# Run fast isolated unit tests (no Docker/DB required)
-pytest -m unit -v
+| Stack | Command | Doc |
+|---|---|---|
+| Production | `docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build` | [deployment.md](../operations/deployment.md) |
+| Monitoring (Prometheus + Grafana) | `docker compose --env-file .env --env-file backend/.env -f docker-compose.monitoring.yml up -d` | [observability.md](../operations/observability.md) |
 
-# Run live infrastructure integration tests (requires running PostgreSQL, Redis, RabbitMQ)
-pytest -m integration -v
+## 9. Continuous integration and security scanning
 
-# Run full test suite with coverage
-pytest -v --cov=backend --cov-report=term-missing
-```
+`.github/workflows/`:
 
-## 7. Health Endpoints
+- **backend.yml** — ruff (blocking correctness rules; full ruleset informational), unit tests, isolated integration
+  tests, migration upgrade/downgrade/upgrade, constraints-up-to-date check.
+- **frontend.yml** — lint, typecheck, unit tests, production build (Node from `frontend/.nvmrc`).
+- **docker.yml** — builds the backend and frontend image targets.
+- **security.yml** — gitleaks secret scan, `pip-audit` of the pinned backend dependencies, `npm audit` (production,
+  high severity).
 
-- `GET /health/live` — Liveness probe (`200`, independent of external services)
-- `GET /health/ready` — Readiness probe (`200` when required DB/brokers are healthy, `503` otherwise)
-- `GET /health` — Aggregate service health summary
+Dependabot (`.github/dependabot.yml`) proposes weekly updates for pip, npm, Docker base images and GitHub Actions.
+Backend pins live in `backend/constraints*.txt`; regenerate with `bash scripts/update_constraints.sh`
+(`--upgrade` / `--upgrade-package X` to move versions deliberately) and review the diff.
+`python scripts/check_env_isolation.py` verifies env-file ownership and per-service variable allow-lists; run it after
+touching Compose `environment:` blocks or env templates.
+
+## 10. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `APP_ENV is not set - backend/.env was not loaded` | pass both `--env-file .env --env-file backend/.env` (create `backend/.env` first) |
+| `required variable X is missing` | add it to the file named in the message (root `.env` or `backend/.env`) |
+| A `*-migrate` container exits non-zero | `docker compose ... logs <service>-migrate`; fix and re-run; dependents wait |
+| Port already in use | change the matching `*_PORT` in the root `.env` |
+| Windows: shell scripts fail with `\r` errors | `.gitattributes` forces LF for `*.sh`; re-checkout the file |
+| RabbitMQ restarts with `.erlang.cookie` permission errors on a fresh volume (Docker on Windows) | remove only the RabbitMQ volume and recreate; known Docker-for-Windows volume quirk |
+| `503 *_DEPENDENCY_UNAVAILABLE` from the gateway | Redis is unreachable; security paths fail closed by design |
+| Tests cannot find modules | run from the repo root; `pyproject.toml` sets `pythonpath = ["backend"]` |
+
+## 11. Health endpoints
+
+`GET /health/live` (process only, never queries dependencies), `GET /health/ready` (`200` when required dependencies and
+background workers are healthy, `503` otherwise) and `GET /health` (aggregate) on every service.

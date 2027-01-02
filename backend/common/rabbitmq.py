@@ -24,6 +24,7 @@ from aio_pika.exceptions import AMQPError
 from pydantic import ValidationError
 
 from common.logging import get_logger
+from common.metrics import record_consumer_event
 from config.config import BaseServiceSettings
 from shared.events import MAX_DLQ_REPLAY_COUNT, MAX_RETRY_ATTEMPTS, EventEnvelope
 
@@ -135,11 +136,14 @@ class RabbitMQManager:
         """Connect to RabbitMQ and declare foundation topic & dead-letter exchanges."""
         if not self.enabled or (self._connection is not None and not self._connection.is_closed):
             return
+        ssl_context = self._settings.rabbitmq_ssl_context()
+        tls_kwargs: dict[str, Any] = {"ssl_context": ssl_context} if ssl_context is not None else {}
 
         try:
             self._connection = await aio_pika.connect_robust(
                 self._settings.rabbitmq_connection_url,
                 timeout=self._settings.RABBITMQ_CONNECT_TIMEOUT,
+                **tls_kwargs,
             )
             self._channel = await self._connection.channel(publisher_confirms=True)
             self._dlx_exchange = await self._channel.declare_exchange(
@@ -543,10 +547,17 @@ class RabbitMQManager:
             else:
                 await message.nack(requeue=False)
             return
+        handler_started = time.perf_counter()
         try:
             await handler(envelope)
             await message.ack()
+            record_consumer_event(
+                self._settings.SERVICE_NAME, success=True, duration_seconds=time.perf_counter() - handler_started
+            )
         except Exception as exc:
+            record_consumer_event(
+                self._settings.SERVICE_NAME, success=False, duration_seconds=time.perf_counter() - handler_started
+            )
             if retry_count + 1 >= max_retries:
                 logger.error(
                     "Event processing exceeded retry limit; routing to DLQ",

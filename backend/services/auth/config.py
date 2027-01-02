@@ -9,7 +9,7 @@ from typing import ClassVar
 from pydantic import Field, field_validator, model_validator
 
 from common.security import generate_aes256_key_b64, generate_ed25519_keypair
-from config.config import BaseServiceSettings, Environment
+from config.config import BaseServiceSettings, Environment, load_settings
 
 
 class AuthSettings(BaseServiceSettings):
@@ -74,14 +74,17 @@ class AuthSettings(BaseServiceSettings):
     @model_validator(mode="after")
     def _validate_auth_crypto_settings(self) -> AuthSettings:
         if self.APP_ENV == Environment.PRODUCTION:
-            if not self.AUTH_JWT_PRIVATE_KEY_PEM:
-                raise ValueError("AUTH_JWT_PRIVATE_KEY_PEM is required in production.")
-            if not self.AUTH_OUTBOX_ENCRYPTION_KEY:
-                raise ValueError("AUTH_OUTBOX_ENCRYPTION_KEY is required in production.")
-            if not self.AUTH_MFA_ENCRYPTION_KEY:
-                raise ValueError("AUTH_MFA_ENCRYPTION_KEY is required in production.")
-            if not self.SERVICE_PUBLIC_KEYS_JSON:
-                raise ValueError("SERVICE_PUBLIC_KEYS_JSON is required in production.")
+            # Runtime signing/encryption keys are only needed by a serving process; a migrate-only container
+            # (PROCESS_ROLE=migrate) never signs, encrypts or verifies anything.
+            if self.PROCESS_ROLE == "serve":
+                if not self.AUTH_JWT_PRIVATE_KEY_PEM:
+                    raise ValueError("AUTH_JWT_PRIVATE_KEY_PEM is required in production.")
+                if not self.AUTH_OUTBOX_ENCRYPTION_KEY:
+                    raise ValueError("AUTH_OUTBOX_ENCRYPTION_KEY is required in production.")
+                if not self.AUTH_MFA_ENCRYPTION_KEY:
+                    raise ValueError("AUTH_MFA_ENCRYPTION_KEY is required in production.")
+                if not self.SERVICE_PUBLIC_KEYS_JSON:
+                    raise ValueError("SERVICE_PUBLIC_KEYS_JSON is required in production.")
         else:
             if not self.AUTH_JWT_PRIVATE_KEY_PEM:
                 priv_pem, _ = generate_ed25519_keypair()
@@ -110,7 +113,7 @@ class AuthSettings(BaseServiceSettings):
 @lru_cache(maxsize=4)
 def get_auth_settings() -> AuthSettings:
     """Return cached AuthSettings instance."""
-    return AuthSettings(SERVICE_NAME="auth", POSTGRES_SCHEMA="auth")
+    return load_settings(AuthSettings, SERVICE_NAME="auth", POSTGRES_SCHEMA="auth")
 
 
 def clear_auth_settings_cache() -> None:

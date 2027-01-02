@@ -1,8 +1,10 @@
 .git
 .gitignore
-.env
-.env.*
-!.env.example
+# Env files at any depth (root, backend/, frontend/): never part of a build context; only templates are kept.
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.*.example
 .venv
 venv
 __pycache__
@@ -15,3 +17,13 @@ docs
 node_modules
 dist
 *.log
+
+# Not needed in any backend image (compose mounts what it needs at runtime)
+**/__pycache__
+**/*.py[cod]
+backend/%SystemDrive%
+.github
+scripts
+database
+deploy
+!deploy/monitoring

@@ -20,6 +20,9 @@ if config.config_file_name is not None:
 settings = get_base_settings()
 target_schema = settings.POSTGRES_SCHEMA
 target_metadata = Base.metadata
+migration_url = settings.MIGRATION_DATABASE_URL or settings.sqlalchemy_database_uri
+_ssl_context = settings.postgres_ssl_context()
+_connect_args = {"ssl": _ssl_context} if _ssl_context is not None else {}
 
 
 def include_object(
@@ -39,7 +42,7 @@ def include_object(
 def run_migrations_offline() -> None:
     """Run migrations in offline SQL generation mode."""
     context.configure(
-        url=settings.sqlalchemy_database_uri,
+        url=migration_url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -72,12 +75,13 @@ def do_run_migrations(connection: Connection) -> None:
 async def run_async_migrations() -> None:
     """Create an async SQLAlchemy engine and run migrations cleanly."""
     section = config.get_section(config.config_ini_section, {})
-    section["sqlalchemy.url"] = settings.sqlalchemy_database_uri
+    section["sqlalchemy.url"] = migration_url
 
     connectable = async_engine_from_config(
         section,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=_connect_args,
     )
 
     async with connectable.connect() as connection:

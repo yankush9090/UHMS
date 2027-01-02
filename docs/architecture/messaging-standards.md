@@ -27,21 +27,69 @@ Every event name must match:
 {
   "event_id": "e1b8f0d8-...",
   "event_name": "platform.base.heartbeat.v1",
-  "event_version": "v1",
+  "event_version": 1,
   "source_service": "base",
   "correlation_id": "7d9c2a44-...",
+  "causation_id": null,
   "timestamp": "2026-12-12T12:00:00Z",
   "tenant_id": null,
   "payload": {}
 }
 ```
 
-## 4. Acknowledgement, Retry & Dead-Letter Queue (DLQ) Standards
+`event_version` is an integer (the legacy string form `"v1"` is still accepted on input). `tenant_id` is optional and is
+never a metric label. Payloads must not contain PHI unless the event is explicitly encrypted (for example the
+AES-256-GCM encrypted password-reset delivery payload).
 
-When future service branches add consumers:
+## 4. Topology
 
-1. **Manual Acknowledgements:** Consumers must set `auto_ack=False` (`no_ack=False`). Messages are `ack`ed only after idempotent persistence/processing succeeds.
-2. **Idempotency:** Consumers must handle duplicate delivery safely using `event_id`.
-3. **Bounded Retries:** Transient failures retry up to `MAX_RETRY_ATTEMPTS` (`3`) using exponential/stepped backoff (`RETRY_BACKOFF_SECONDS = (5, 30, 120)`) via delayed retry queues or headers (`x-retry-count`).
-4. **Dead-Letter Routing:** Messages exceeding `MAX_RETRY_ATTEMPTS` or failing permanently with malformed payloads must be `nack(requeue=False)` so RabbitMQ routes them to `uhms.events.dlx` and into a service-specific `<queue>.dlq` for operator inspection and replay.
-5. **No PHI in Logs:** Consumer error logs must redact sensitive fields using `common.logging.redact_sensitive_data()`.
+- Exchanges: `uhms.events` (topic, durable) and `uhms.events.dlx` (topic, durable), declared by every
+  `RabbitMQManager.connect()`.
+- Each consuming service declares a durable work queue through `declare_service_queue(queue, binding_keys=...)`:
+  `authorization.domain_events`, `tenant.auth_events`, `platform.domain_events`. The queue is dead-lettered to
+  `uhms.events.dlx` with routing key `<queue>.dlq`, bound to the durable `<queue>.dlq`.
+- Quarantine: `<queue>.dlq.quarantine` holds messages that must not be replayed again (see section 7).
+- Routing keys are the event names; consumers bind to explicit names, never `#`.
+
+## 5. Transactional outbox
+
+1. The service writes the domain change **and** an `<schema>.outbox_events` row in one SQL transaction
+   (`OutboxEventMixin`: `event_id` unique, `routing_key`, `correlation_id`, `causation_id`, `tenant_id`, `payload`,
+   `status` pending/published/failed, `attempts`, `next_attempt_at`).
+2. A background relay (`_outbox_relay_loop` in each service's `main.py`) calls `relay_outbox_batch()`: it claims pending
+   rows with `SELECT ... FOR UPDATE SKIP LOCKED`, publishes with **publisher confirms** (`DeliveryMode.PERSISTENT`) and marks
+   them published.
+3. On a publish failure `attempts` is incremented and `next_attempt_at` is pushed back by the stepped backoff
+   `RETRY_BACKOFF_SECONDS = (5, 30, 120)`; after `MAX_RETRY_ATTEMPTS = 3` the row becomes `failed` (alert
+   `OutboxEventsFailed`) and needs operator action.
+4. Delivery is **at least once**. Duplicates are possible after a crash between the confirm and the status update, so
+   consumers must be idempotent.
+
+## 6. Consumers, inbox and acknowledgement
+
+- **Inbox / idempotency:** consumers record handled `event_id` values in `<schema>.processed_events`
+  (`ProcessedEventMixin`) in the same transaction as their effects; a redelivered event is a no-op. Ordering-sensitive
+  consumers (authorization) also enforce monotonic `source_version`/timestamp and use advisory locks.
+- **Manual acknowledgement:** `handle_incoming_message()` acknowledges only after the handler succeeded.
+- **Retries:** on a handler error the message is republished to its own work queue with header `x-retry-count + 1` and the
+  original is acknowledged. This retry is **immediate (no delay queue)**; the stepped backoff above applies only to the
+  outbox relay. When `x-retry-count + 1 >= 3` the message is dead-lettered with reason `max_retries_exceeded`.
+- **Malformed payloads** (not JSON / not a valid envelope) are dead-lettered immediately (`malformed_payload`).
+- **Correlation:** `correlation_id` is copied from the originating request into the outbox row and the message; consumers
+  log it. `causation_id` links an event to the event that caused it.
+- Error logs must never include payloads; they are redacted by `common.logging.redact_sensitive_data()`.
+
+## 7. Dead-letter queues and replay
+
+`<queue>.dlq` is inspected and replayed by operators through the replay endpoints of the authorization and platform services (queue
+allow-list, replay budget `RABBITMQ_MAX_DLQ_REPLAYS`, durable ledger `dlq_replay_states`). Messages that exceed the
+budget or carry invalid counters move to `<queue>.dlq.quarantine`; there is no self-service recovery API for quarantined
+messages. Exactly-once across PostgreSQL and RabbitMQ is deliberately **not** claimed
+(see the crash-window note in [authorization.md](authorization.md)).
+
+## 8. Observability and limitations
+
+Counters `uhms_outbox_events_total`, `uhms_consumer_events_total` and per-queue backlog (including `*.dlq`) are
+available when monitoring is enabled ([observability.md](../operations/observability.md)). Limitations: no delayed
+retry queue, no schema registry for event payloads, no event-version negotiation beyond the `.v<major>` name, and the
+replay tooling exists only in the authorization and platform services.
