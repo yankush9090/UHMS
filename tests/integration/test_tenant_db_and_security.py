@@ -42,6 +42,19 @@ pytestmark = pytest.mark.integration
 _ROOT = Path(__file__).resolve().parents[2]
 
 
+async def _clear_gateway_ip_rate_limits(redis_client) -> None:
+    """Delete only the gateway per-IP rate-limit counters (`rl:gw:ip:*`) left in the shared test Redis.
+
+    Every in-process gateway in the suite appears as the same client IP, and the counter is a fixed 60 s window,
+    so on a fast runner earlier modules' requests are still counted here. Targeted deletion only: never FLUSHDB,
+    and `rl:login:*`, tenant-context gates, revocations and authorization caches are left alone.
+    """
+    assert redis_client is not None
+    stale = [key async for key in redis_client.scan_iter(match="rl:gw:ip:*", count=500)]
+    if stale:
+        await redis_client.delete(*stale)
+
+
 def _run_tenant_migrations() -> None:
     tenant_ini = _ROOT / "backend" / "services" / "tenant" / "alembic.ini"
     command.upgrade(Config(str(tenant_ini)), "head")
@@ -326,6 +339,8 @@ async def test_tenant_full_lifecycle_security_and_auth_event_consumer() -> None:
         RABBITMQ_ENABLED=False,
         TENANT_SERVICE_URL="http://tenant-service:8000",
         GATEWAY_SERVICE_PRIVATE_KEY_PEM=gw_svc_priv,
+        # Test-only headroom (production default is 120 per 60 s per IP); all requests share one in-process IP.
+        GATEWAY_RATE_LIMIT_MAX=5000,
     )
 
     tenant_app = create_tenant_app(
@@ -377,6 +392,7 @@ async def test_tenant_full_lifecycle_security_and_auth_event_consumer() -> None:
                 base_url="http://gateway:8000",
             ) as gw_client,
         ):
+            await _clear_gateway_ip_rate_limits(tenant_app.state.redis_manager.get_client())
             owner_id, member_id = uuid4(), uuid4()
             owner_sid, member_sid = uuid4(), uuid4()
             owner_jwt = _mint_user_jwt(owner_id, owner_sid)
@@ -791,6 +807,8 @@ async def test_redis_data_loss_and_internal_rls_security() -> None:
         GATEWAY_SERVICE_KEY_ID="gw-k1",
         GATEWAY_SERVICE_PRIVATE_KEY_PEM=gw_priv_pem,
         TENANT_SERVICE_URL="http://tenant-test",
+        # Test-only headroom (production default is 120 per 60 s per IP); all requests share one in-process IP.
+        GATEWAY_RATE_LIMIT_MAX=5000,
     )
 
     def _mint_user_jwt(uid: UUID, sid: UUID) -> str:
@@ -832,6 +850,7 @@ async def test_redis_data_loss_and_internal_rls_security() -> None:
             gw_app.router.lifespan_context(gw_app),
             httpx.AsyncClient(transport=httpx.ASGITransport(app=gw_app), base_url="http://gateway-test") as gw_client,
         ):
+            await _clear_gateway_ip_rate_limits(rc)
             svc_tok = mint_service_token(
                 caller_service="gateway",
                 target_service="tenant",
